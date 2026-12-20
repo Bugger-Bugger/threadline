@@ -29,3 +29,10 @@ def add_recent(path: str | Path) -> None:
         f.write_text(json.dumps(items[:MAX_RECENT]), encoding="utf-8")
     except OSError:
         pass  # remembering is a convenience, never a reason to fail
+
+
+def clear_recent() -> None:
+    try:
+        _file().unlink(missing_ok=True)
+    except OSError:
+        pass

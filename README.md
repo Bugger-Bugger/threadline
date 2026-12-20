@@ -61,7 +61,15 @@ The token is kept in `~/.threadline/github.json` (readable by your user only) an
 - **Push to GitHub** – pushes the current branch to `origin` and sets it as upstream. Enabled when origin is a GitHub
   repository you can write to and there is something to push. *Link as origin → owner/repo* points the project at
   the repository selected on the left (asks before replacing an existing origin).
+- **History** – every repository you open, click or link as origin (public *and* private) is remembered at the top of the
+  list, newest first, and survives restarts (`~/.threadline/github_history.json`, readable by your user only; only names
+  and descriptions are saved — no token, no file contents). The ✕ on a row removes one entry, **Clear** removes them all
+  (after a confirmation; nothing is deleted on GitHub or on disk). Private entries need the account connected to open.
+  The *Recent* list of local projects on the start screen has its own **Clear** button.
 - The token is passed to git through the environment and only for github.com — it is never written into the remote URL.
+  For the push git is told to ignore credential helpers / askpass programs (Git Credential Manager, VS Code, ...) and to use
+  HTTPS even when origin is an SSH address. If a push fails, the message says what to do and shows git's own words below it;
+  the details are also written to `~/.threadline/threadline.log`.
 
 ## Project layout
 
@@ -70,7 +78,8 @@ main.py            # `python main.py` / `flet run`
 src/threadline/
   core/            # no UI here — easy to test and reuse on every platform
     models.py      # dataclasses: Commit, Branch, FileDiff, Hunk, DiffLine
-    recent.py      # recently opened repositories
+    recent.py      # recently opened local projects (can be cleared)
+    history.py     # saved history of GitHub repositories, public and private (can be cleared)
     git_repo.py    # reads history through the git CLI, parses diffs; status, commit-all and push
     groups.py      # commits grouped by day (Timeline view)
     tree_layout.py # geometry of the Timeline (trunk, day cards, commit blocks)

@@ -6,6 +6,7 @@ THREADLINE deliberately reads Git history instead of watching the filesystem
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import re
 import shutil
@@ -14,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .models import Branch, Commit, DiffLine, FileDiff, Hunk, RepoSnapshot, RepoStatus
+
+log = logging.getLogger("threadline")
 
 _SEP = "\x1f"
 _END = "\x1e"
@@ -85,7 +88,8 @@ class GitRepo:
         except FileNotFoundError as exc:      # folder vanished, or git disappeared
             raise GitError(f"Cannot run git in {self.path}: {exc}") from exc
         except subprocess.TimeoutExpired as exc:
-            raise GitError(f"git {args[0]} timed out after {int(exc.timeout)} s") from exc
+            sub = next((a for a in args if not a.startswith("-") and "=" not in a), args[0])
+            raise GitError(f"git {sub} timed out after {int(exc.timeout)} s") from exc
         if check and proc.returncode != 0:
             raise GitError(proc.stderr.strip() or f"git {' '.join(args)} failed")
         return proc.stdout
@@ -296,40 +300,107 @@ class GitRepo:
             return f"The remote is {st.behind} commit(s) ahead — pull first"
         return None
 
+    def git_version(self) -> tuple[int, ...]:
+        """(2, 43, 0) for 'git version 2.43.0.windows.1'; () when it cannot be read."""
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", self._run("--version", check=False))
+        return tuple(int(g) for g in m.groups() if g is not None) if m else ()
+
     def push(self, remote: str = "origin", token: str | None = None, timeout: float = 180) -> str:
-        """Push the current branch and set it as upstream. The token never lands in a URL or argv:
-        it is handed to git through the environment and only sent to github.com."""
+        """Push the current branch and set it as upstream.
+
+        The token never lands in a URL or in argv: it is handed to git through the environment and is
+        only sent to github.com. For this one command git is also told to
+          * ignore credential helpers and askpass programs (Git Credential Manager, the helper that
+            VS Code / PyCharm put into the environment ...) - they pop up windows, wait forever or
+            answer with stale credentials instead of the token;
+          * talk HTTPS to github.com even if origin is an SSH address (the token cannot be used by ssh).
+        """
         st = self.status()
         reason = self.why_cannot_push(remote, st)
         if reason:
             raise GitError(reason)
-        env = {"GIT_TERMINAL_PROMPT": "0"}          # never hang waiting for a password prompt
+        args: list[str] = []
+        env = {"GIT_TERMINAL_PROMPT": "0",          # never hang waiting for a password prompt
+               "GCM_INTERACTIVE": "never",          # Git Credential Manager: no sign-in window
+               "GIT_ASKPASS": "", "SSH_ASKPASS": ""}   # empty = "no helper", so nothing can pop up
         if token:
+            version = self.git_version()
+            if version and version < (2, 31):
+                raise GitError(f"Your git is too old ({'.'.join(map(str, version))}): pushing with a token needs "
+                               "git 2.31 or newer. Update it from https://git-scm.com/downloads")
             basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
-                       GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}")
+            n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)      # keep config the user's environment already has
+            env.update({"GIT_CONFIG_COUNT": str(n + 1),
+                        f"GIT_CONFIG_KEY_{n}": "http.https://github.com/.extraheader",
+                        f"GIT_CONFIG_VALUE_{n}": f"Authorization: Basic {basic}"})
+            args += ["-c", "credential.helper=",
+                     "-c", "url.https://github.com/.insteadOf=git@github.com:",
+                     "-c", "url.https://github.com/.insteadOf=ssh://git@github.com/"]
+        log.info("git push: remote=%s branch=%s git=%s token=%s extra_args=%s", remote, st.branch,
+                 ".".join(map(str, self.git_version())), "yes" if token else "no", args)
         try:
-            self._run("push", "--set-upstream", remote, f"HEAD:refs/heads/{st.branch}",
+            self._run(*args, "push", "--set-upstream", remote, f"HEAD:refs/heads/{st.branch}",
                       env=env, timeout=timeout)
+            log.info("git push: ok")
         except GitError as exc:
+            log.warning("git push failed: %s", _redact(str(exc), token))
             raise GitError(_explain_push_error(str(exc), token)) from exc
         return f"Pushed {st.branch} to {remote}"
 
 
+def _redact(message: str, token: str | None) -> str:
+    """The message without the token and without the Authorization header built from it."""
+    if token:
+        message = message.replace(token, "***")
+        message = message.replace(base64.b64encode(f"x-access-token:{token}".encode()).decode(), "***")
+    return re.sub(r"(?i)(authorization: *\w+ )\S+", r"\1***", message)
+
+
+def _git_said(text: str, limit: int = 500) -> str:
+    """The useful tail of git's own message (progress noise removed), for showing under our explanation."""
+    lines = [l.strip() for l in text.splitlines()
+             if l.strip() and not l.strip().startswith(("Enumerating", "Counting", "Compressing", "Writing",
+                                                         "Delta", "Total", "To http", "To git@"))]
+    out = "\n".join(lines)
+    return out if len(out) <= limit else "…" + out[-limit:]
+
+
 def _explain_push_error(message: str, token: str | None) -> str:
-    text = message.replace(token, "***") if token else message
+    """Turn git's stderr into a sentence that says what to do. The original text follows it, so a case
+    that is not recognised (or recognised wrongly) can still be diagnosed from the screen."""
+    text = _redact(message, token).strip()
     low = text.lower()
-    if "non-fast-forward" in low or "fetch first" in low:
-        return "GitHub rejected the push: the remote has commits you do not have — pull first."
-    if "protected branch" in low:
-        return "GitHub rejected the push: this branch is protected — push to another branch and open a pull request."
-    if "authentication failed" in low or "invalid username or password" in low or "403" in low:
-        return "GitHub refused the token. It needs write access to this repository (scope “repo”, or Contents: read & write)."
-    if "repository not found" in low or "not found" in low:
-        return "Repository not found — it does not exist, or the token cannot see it."
-    if "could not resolve host" in low or "unable to access" in low:
-        return "Cannot reach GitHub — check your internet connection."
-    return text.strip() or "git push failed"
+    why: str | None = None
+    if "non-fast-forward" in low or "fetch first" in low or "tip of your current branch is behind" in low:
+        why = "GitHub rejected the push: the remote has commits you do not have — pull first."
+    elif "gh006" in low or "protected branch" in low:
+        why = "GitHub rejected the push: this branch is protected — push to another branch and open a pull request."
+    elif "gh013" in low or "push protection" in low or "secret scanning" in low:
+        why = ("GitHub blocked the push because it found a secret (a token or password) in the commits. "
+               "Remove it from the history, or follow the link in the message below to allow it.")
+    elif "workflow" in low and "scope" in low:
+        why = "The token may not change .github/workflows files: add the “workflow” scope to it."
+    elif "gh001" in low or "file size limit" in low or "exceeds github" in low:
+        why = "GitHub refuses files over 100 MB: remove the large file from the commits (or use Git LFS)."
+    elif ("could not read username" in low or "terminal prompts disabled" in low or "authentication failed" in low
+          or "invalid username or password" in low or "bad credentials" in low or "error: 401" in low):
+        why = "GitHub did not accept the token (expired, revoked or mistyped). Create a new one and connect again."
+    elif "permission to" in low and "denied" in low or "error: 403" in low or "write access" in low:
+        why = ("The token has no write access to this repository. Classic token: scope “repo”; fine-grained: "
+               "this repository with Contents → Read and write. For an organization the token may also need "
+               "SSO authorization.")
+    elif "repository not found" in low or "error: 404" in low:
+        why = "Repository not found — it does not exist, or the token cannot see it (private repositories need access)."
+    elif "ssl" in low and ("certificate" in low or "schannel" in low or "unable to get local issuer" in low):
+        why = ("git does not trust the HTTPS certificate (antivirus / proxy / outdated CA store). On Windows try: "
+               "git config --global http.sslBackend schannel")
+    elif "could not resolve host" in low or "failed to connect" in low or "timed out" in low \
+            or "connection was reset" in low or "unable to access" in low and "403" not in low:
+        why = "Cannot reach GitHub — check your internet connection, proxy or firewall."
+    if why is None:
+        return _git_said(text) or "git push failed"
+    detail = _git_said(text)
+    return f"{why}\n\ngit said:\n{detail}" if detail else why
 
 
 def parse_diff(text: str) -> list[FileDiff]:

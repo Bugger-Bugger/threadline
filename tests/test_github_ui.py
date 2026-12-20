@@ -3,7 +3,7 @@ import flet as ft
 import pytest
 from conftest import git
 
-from threadline.core import GitHubError, GitRepo, RemoteEntry, RemoteRepo, load_token
+from threadline.core import GitHubError, GitRepo, RemoteEntry, RemoteRepo, load_history, load_token
 from threadline.ui.app import ThreadlineApp
 
 
@@ -65,6 +65,9 @@ class FakeClient:
 
     def file_text(self, full, path, ref):
         return None if path.endswith(".png") else f"content of {path}\nline 2\n"
+
+
+HISTORY_ROWS = 3          # one remembered repository = header + its row + divider
 
 
 def make(repo):
@@ -218,7 +221,7 @@ def test_public_repository_opens_without_an_account(repo):
     gh.open_public()
     assert gh.selected.full_name == "torvalds/linux" and gh.opened[0].full_name == "torvalds/linux"
     assert [e for e in rows(app)][0] == "3 files"                      # its files are browsable
-    assert gh.open_field.value == "" and len(gh.repo_list.controls) == 1
+    assert gh.open_field.value == "" and len(gh.repo_list.controls) == 1 + HISTORY_ROWS      # + the history block
     gh._toggle(RemoteEntry("README.md", "blob"))
     assert "content of README.md" in rows(app)
     assert gh.link_btn.visible and gh.push_btn.disabled                  # linking is possible, pushing needs the token
@@ -232,7 +235,7 @@ def test_user_name_lists_their_public_repositories_and_back_returns(repo):
     gh.select_repo(gh.other[0])
     assert gh.selected.full_name == "someone/a"
     gh.back_to_account()
-    assert gh.other_login is None and len(gh.repo_list.controls) == 2
+    assert gh.other_login is None and len(gh.repo_list.controls) == 2 + HISTORY_ROWS    # someone/a is in the history now
 
 
 def test_open_public_reports_bad_input_and_missing_repos(repo):
@@ -241,3 +244,59 @@ def test_open_public_reports_bad_input_and_missing_repos(repo):
     assert "owner/name" in gh.notice.value
     gh.open_field.value = "ghost/none"; gh.open_public()
     assert "Not found" in gh.notice.value and gh.selected is None and not gh.opened
+
+
+# ------------------------------------------------------------------ history of repositories
+def test_opened_and_selected_repositories_are_saved_public_and_private(repo):
+    app = make(repo); gh = app.github
+    gh.open_field.value = "torvalds/linux"; gh.open_public()                  # public, no account
+    gh.token_field.value = "good"; gh.connect()
+    gh.select_repo(REPOS[0])                                                  # private
+    assert [r.full_name for r in load_history()] == ["ada/proj", "torvalds/linux"]
+    assert [r.private for r in load_history()] == [True, False]
+    again = make(repo).github                                                 # the app was restarted
+    assert [r.full_name for r in again.history] == ["ada/proj", "torvalds/linux"]
+
+
+def test_automatic_origin_match_is_not_history(repo):
+    GitRepo(repo).set_remote("origin", "https://github.com/ada/proj.git")
+    from threadline.core import save_token
+    save_token("good")
+    app = make(repo); app.switch("github")
+    assert app.github.selected.full_name == "ada/proj" and load_history() == []
+
+
+def test_history_entry_can_be_removed_and_reselected_moves_up(repo):
+    app = make(repo); gh = app.github
+    gh.token_field.value = "good"; gh.connect()
+    gh.select_repo(REPOS[0]); gh.select_repo(REPOS[1]); gh.select_repo(REPOS[0])
+    assert [r.full_name for r in gh.history] == ["ada/proj", "org/lib"]
+    gh.forget_repo(gh.history[0])
+    assert [r.full_name for r in load_history()] == ["org/lib"]
+
+
+def test_clear_history_asks_first_then_forgets_everything(repo):
+    app = make(repo); gh = app.github
+    gh.token_field.value = "good"; gh.connect(); gh.select_repo(REPOS[0]); gh.select_repo(REPOS[1])
+    gh.clear_history_click()
+    dialog = gh.page.dialogs[-1]
+    assert "2 repositories (1 private, 1 public)" in dialog.content.value
+    dialog.actions[0].on_click(None)                                          # Cancel
+    assert len(load_history()) == 2
+    gh.clear_history_click(); gh.page.dialogs[-1].actions[1].on_click(None)   # Clear
+    assert gh.history == [] and load_history() == [] and gh.notice.value == "✓ History cleared"
+
+
+def test_private_history_entry_needs_the_account(repo):
+    app = make(repo); gh = app.github
+    gh.history = [RemoteRepo("ada/proj", None, True, "main", "https://github.com/ada/proj.git", "u")]
+    gh.open_history(gh.history[0])
+    assert "private" in gh.notice.value and gh.selected is None
+
+
+def test_linking_and_pushing_remember_the_repository(repo, monkeypatch):
+    app = make(repo); gh = app.github
+    gh.token_field.value = "good"; gh.connect(); gh.select_repo(REPOS[0])
+    gh.clear_history_click(); gh.page.dialogs[-1].actions[1].on_click(None)
+    gh.link_origin()
+    assert [r.full_name for r in load_history()] == ["ada/proj"]

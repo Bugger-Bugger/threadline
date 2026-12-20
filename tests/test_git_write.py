@@ -130,3 +130,47 @@ def test_token_is_sent_by_environment_not_by_argument(repo, tmp_path, monkeypatc
     assert not any("ghp_SECRET123" in a for a in seen["args"])
     assert seen["env"]["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
     assert "ghp_SECRET123" not in r.remotes()["origin"]
+
+
+def test_push_ignores_credential_helpers_and_keeps_existing_git_config_from_the_environment(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.abbrev"); monkeypatch.setenv("GIT_CONFIG_VALUE_0", "9")
+    r, _ = _with_remote(repo, tmp_path)
+    seen = {}
+    real = r._run
+
+    def spy(*args, **kw):
+        seen["args"], seen["env"] = args, kw.get("env") or {}
+        return real(*args, **kw)
+
+    monkeypatch.setattr(r, "_run", spy)
+    r.push(token="ghp_SECRET123")
+    assert "credential.helper=" in seen["args"]                                  # no GCM window, no stale password
+    assert seen["env"]["GIT_ASKPASS"] == "" and seen["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert seen["env"]["GIT_CONFIG_COUNT"] == "2"                                # the user's own entry survives
+    assert seen["env"]["GIT_CONFIG_KEY_1"] == "http.https://github.com/.extraheader"
+    assert any(a == "url.https://github.com/.insteadOf=git@github.com:" for a in seen["args"])   # ssh origin -> https
+
+
+@pytest.mark.parametrize("git_said,expected", [
+    ("remote: Permission to ada/p.git denied to bob.\nfatal: unable to access 'x': The requested URL returned error: 403",
+     "no write access"),
+    ("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "did not accept the token"),
+    ("fatal: unable to access 'x': SSL certificate problem: unable to get local issuer certificate", "certificate"),
+    ("fatal: unable to access 'x': Could not resolve host: github.com", "Cannot reach GitHub"),
+    ("remote: error: GH013: Repository rule violations found\nremote: - Push cannot contain secrets", "secret"),
+    ("! [rejected] main -> main (fetch first)", "pull first"),
+])
+def test_push_errors_are_explained_and_keep_gits_own_words(git_said, expected):
+    from threadline.core.git_repo import _explain_push_error
+    text = _explain_push_error(git_said, "ghp_SECRET123")
+    assert expected in text
+    assert git_said.splitlines()[-1].strip() in text                             # the original line stays visible
+
+
+def test_push_error_never_shows_the_token():
+    from threadline.core.git_repo import _explain_push_error
+    import base64
+    basic = base64.b64encode(b"x-access-token:ghp_SECRET123").decode()
+    text = _explain_push_error(f"fatal: odd ghp_SECRET123\nAuthorization: Basic {basic}", "ghp_SECRET123")
+    assert "ghp_SECRET123" not in text and basic not in text

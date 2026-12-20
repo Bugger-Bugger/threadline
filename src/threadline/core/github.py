@@ -5,6 +5,7 @@ No UI in here. The token is stored in ~/.threadline/github.json, readable by the
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import urllib.error
@@ -12,6 +13,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+log = logging.getLogger("threadline")
 
 API_URL = "https://api.github.com"
 MAX_REPO_PAGES = 10          # 1000 repositories is plenty for a picker
@@ -64,18 +67,26 @@ def _token_file() -> Path:
 
 
 def load_token() -> str | None:
+    f = _token_file()
     try:
-        data = json.loads(_token_file().read_text(encoding="utf-8"))
+        data = json.loads(f.read_text(encoding="utf-8"))
         token = data.get("token")
-        return token if isinstance(token, str) and token else None
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
+        log.info("token: no saved token (%s does not exist)", f)
         return None
+    except (OSError, ValueError, AttributeError) as exc:
+        log.warning("token: cannot read %s: %s", f, exc)
+        return None
+    ok = isinstance(token, str) and bool(token)
+    log.info("token: %s in %s", "loaded" if ok else "file has no token", f)
+    return token if ok else None
 
 
 def save_token(token: str) -> None:
     f = _token_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps({"token": token}), encoding="utf-8")
+    log.info("token: saved to %s", f)
     try:
         f.chmod(0o600)             # no-op on Windows, where the profile folder is already private
     except OSError:

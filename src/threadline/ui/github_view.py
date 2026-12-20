@@ -15,7 +15,8 @@ from typing import Callable
 import flet as ft
 
 from ..core import (GitError, GitHubClient, GitHubError, GitHubUser, GitRepo, RemoteEntry, RemoteRepo,
-                    RepoSnapshot, clear_token, load_token, parse_github_url, parse_repo_ref, save_token)
+                    RepoSnapshot, add_history, clear_history, clear_token, load_history, load_token,
+                    parse_github_url, parse_repo_ref, remove_history, save_token)
 from . import theme as t
 from .common import refresh, txt
 from .split_pane import SplitPane
@@ -25,6 +26,7 @@ log = logging.getLogger("threadline")
 TOKEN_PAGE = "https://github.com/settings/tokens/new?scopes=repo&description=THREADLINE"
 MAX_TREE_ROWS = 1500       # rows drawn at once; folders are collapsed, so this is rarely reached
 PREVIEW_LINES = 150
+HISTORY_SHOWN = 5          # history rows visible before "Show all"
 
 
 def _hide_credentials(url: str) -> str:
@@ -48,6 +50,8 @@ class GitHubPanel:
         self.opened: list[RemoteRepo] = []                # public repositories opened by name
         self.other: list[RemoteRepo] = []                 # public repositories of another user
         self.other_login: str | None = None
+        self.history: list[RemoteRepo] = load_history()   # repositories opened or linked before (public + private)
+        self.history_all = False                          # "Show all" pressed
         self.selected: RemoteRepo | None = None
         self.branch: str | None = None
         self.entries: list[RemoteEntry] = []
@@ -62,6 +66,7 @@ class GitHubPanel:
         self._refreshing = False
         self._refresh_again = False
         self._want_auto = True                            # preselect the repository that origin points to
+        self._logged_state: tuple | None = None           # last button state written to the log
 
         self.launcher = ft.UrlLauncher()
         page.services.append(self.launcher)
@@ -141,6 +146,7 @@ class GitHubPanel:
             try:
                 return "ok", work()
             except (GitError, GitHubError) as exc:
+                log.warning("GitHub tab: %s", exc)
                 return "err", str(exc)
             except Exception as exc:                      # never let a worker die silently
                 log.exception("GitHub tab: background work failed")
@@ -206,7 +212,9 @@ class GitHubPanel:
         buttons are right the moment the action is over."""
         repo = self.get_repo()
         if self.acting or repo is None:
+            log.info("%s ignored: acting=%s repo=%s", label, self.acting, repo is not None)
             return
+        log.info("%s started", label)
         self.acting = True
         self._notice(label)
         self._sync_ring()
@@ -222,6 +230,7 @@ class GitHubPanel:
 
         def finish(error: str | None = None, snapshot: RepoSnapshot | None = None) -> None:
             self.acting = False
+            log.info("%s %s", label, f"FAILED: {error}" if error else "finished")
             if snapshot is not None and repo is self.get_repo():
                 self.local, self.local_error = snapshot, None
             if error:
@@ -304,6 +313,7 @@ class GitHubPanel:
 
     def connect(self, e=None) -> None:
         token = (self.token_field.value or "").strip()
+        log.info("Connect clicked: token field %s", "filled" if token else "EMPTY")
         if not token:
             self._notice("⚠ Paste a token first", t.DEL_FG)
             self.page.update()
@@ -315,6 +325,7 @@ class GitHubPanel:
 
         def done(result):
             user, repos = result
+            log.info("Connect: GitHub accepted the token, user=%s repos=%d", user.login, len(repos))
             save_token(token)
             self.token, self.client, self.user = token, client, user
             self.token_field.value = ""
@@ -367,11 +378,13 @@ class GitHubPanel:
         else:
             mine = {r.full_name.lower() for r in self.repos}
             source = [*[r for r in self.opened if r.full_name.lower() not in mine], *self.repos]
+            rows += self._history_rows(needle)
+        repo_rows: list[ft.Control] = []
         for r in source:
             if needle and needle not in r.full_name.lower() and needle not in (r.description or "").lower():
                 continue
             on = self.selected is not None and r.full_name == self.selected.full_name
-            rows.append(ft.Container(
+            repo_rows.append(ft.Container(
                 padding=ft.Padding.symmetric(horizontal=12, vertical=6), ink=True,
                 bgcolor=t.SELECT_BG if on else None, on_click=lambda e, r=r: self.select_repo(r),
                 content=ft.Column(spacing=2, controls=[
@@ -383,12 +396,88 @@ class GitHubPanel:
                         *([txt("read-only", size=10, color=t.MUTED)] if not r.can_push else [])]),
                     *([txt(r.description, size=11, color=t.MUTED, no_wrap=True,
                            overflow=ft.TextOverflow.ELLIPSIS)] if r.description else [])])))
-        if not any(isinstance(c, ft.Container) and c.on_click for c in rows):
+        if not repo_rows:
             msg = ("No repositories match" if source else "Connect your account, or open a public repository above"
                    if not self.user else "This account has no repositories")
-            rows.append(ft.Container(txt(msg, size=12, color=t.MUTED), padding=12))
-        self.repo_list.controls = rows
+            repo_rows.append(ft.Container(txt(msg, size=12, color=t.MUTED), padding=12))
+        self.repo_list.controls = [*rows, *repo_rows]
         refresh(self.repo_list)
+
+    # ------------------------------------------------------------------- history
+    def _history_rows(self, needle: str) -> list[ft.Control]:
+        """The "History" block above the repository list: header with Clear, then the entries."""
+        items = [r for r in self.history
+                 if not needle or needle in r.full_name.lower() or needle in (r.description or "").lower()]
+        if not items:
+            return []
+        shown = items if self.history_all else items[:HISTORY_SHOWN]
+        private = sum(r.private for r in self.history)
+        rows: list[ft.Control] = [ft.Container(
+            padding=ft.Padding.only(left=12, right=4, top=2, bottom=0),
+            content=ft.Row(spacing=6, controls=[
+                ft.Icon(ft.Icons.HISTORY, size=14, color=t.MUTED),
+                txt(f"History · {len(self.history)}" + (f" ({private} private)" if private else ""),
+                    size=12, color=t.MUTED, expand=True),
+                ft.TextButton("Clear", icon=ft.Icons.DELETE_OUTLINE, on_click=self.clear_history_click)]))]
+        for r in shown:
+            on = self.selected is not None and r.full_name.lower() == self.selected.full_name.lower()
+            rows.append(ft.Container(
+                padding=ft.Padding.only(left=12, right=4, top=2, bottom=2), ink=True,
+                bgcolor=t.SELECT_BG if on else None, on_click=lambda e, r=r: self.open_history(r),
+                content=ft.Row(spacing=6, controls=[
+                    ft.Icon(ft.Icons.LOCK_OUTLINE if r.private else ft.Icons.PUBLIC, size=14, color=t.MUTED),
+                    txt(r.full_name, size=13, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                    ft.IconButton(ft.Icons.CLOSE, icon_size=14, icon_color=t.MUTED, tooltip="Remove from history",
+                                  on_click=lambda e, r=r: self.forget_repo(r))])))
+        if len(items) > HISTORY_SHOWN:
+            rows.append(ft.Container(padding=ft.Padding.only(left=6), content=ft.TextButton(
+                "Show less" if self.history_all else f"Show all {len(items)}", on_click=self.toggle_history_all)))
+        rows.append(ft.Divider(height=1, color=t.BORDER))
+        return rows
+
+    def _remember(self, repo: RemoteRepo | None) -> None:
+        """Put a repository the user opened or linked at the top of the saved history."""
+        if repo is not None:
+            self.history = add_history(repo)
+            self.render_repos()
+
+    def open_history(self, repo: RemoteRepo) -> None:
+        if repo.private and not self.token:
+            self._notice(f"⚠ {repo.full_name} is private — connect your GitHub account to open it", t.DEL_FG)
+            self.page.update()
+            return
+        self.select_repo(repo)
+
+    def forget_repo(self, repo: RemoteRepo) -> None:
+        self.history = remove_history(repo.full_name)
+        self.render_repos()
+        self.page.update()
+
+    def toggle_history_all(self, e=None) -> None:
+        self.history_all = not self.history_all
+        self.render_repos()
+        self.page.update()
+
+    def clear_history_click(self, e=None) -> None:
+        n = len(self.history)
+        if not n:
+            return
+        private = sum(r.private for r in self.history)
+
+        def confirmed(ev):
+            self.page.pop_dialog()
+            self.history, self.history_all = clear_history(), False
+            self.render_repos()
+            self._ok("History cleared")
+            self.page.update()
+
+        self.page.show_dialog(ft.AlertDialog(
+            modal=True, title=ft.Text("Clear history?"),
+            content=ft.Text(f"{n} repositor{'y' if n == 1 else 'ies'} ({private} private, {n - private} public) "
+                            "will be removed from the history on this computer.\n"
+                            "Nothing is deleted on GitHub or on disk."),
+            actions=[ft.TextButton("Cancel", on_click=lambda ev: self.page.pop_dialog()),
+                     ft.FilledButton("Clear", on_click=confirmed)]))
 
     def open_public(self, e=None) -> None:
         """Open a public repository by name or link, or list the public repositories of a user."""
@@ -425,6 +514,8 @@ class GitHubPanel:
     def select_repo(self, repo: RemoteRepo, branch: str | None = None, quiet: bool = False) -> None:
         self._want_auto = False                      # the user chose: stop preselecting by origin
         self.selected = repo
+        if not quiet:                                # opened / clicked by the user (not the automatic origin match)
+            self._remember(repo)
         self.branch = branch or repo.default_branch
         self.entries, self.expanded, self.preview_open, self.preview_cache = [], set(), set(), {}
         self.render_repos(); self.render_repo_header(); self.render_tree()
@@ -687,11 +778,32 @@ class GitHubPanel:
         if push_why is None and self.local and self.local.status.changes:
             extra = f"{self.local.status.changes} uncommitted file(s) will not be pushed — commit first"
         self.push_why.value = push_why or extra
+        self.push_why.color = "#f2cc60" if push_why else t.MUTED      # a reason must be noticed
         self.commit_why.visible, self.push_why.visible = bool(commit_why), bool(push_why or extra)
+        state = (self.push_btn.disabled, push_why, self.commit_btn.disabled, commit_why)
+        if state != self._logged_state:                     # one line per change, not one per repaint
+            self._logged_state = state
+            log.info("buttons: Push %s%s | Commit %s%s | %s", "DISABLED" if self.push_btn.disabled else "enabled",
+                     f" ({push_why})" if push_why else (" (acting)" if self.acting else ""),
+                     "DISABLED" if self.commit_btn.disabled else "enabled", f" ({commit_why})" if commit_why else "",
+                     self._describe_state())
+
+    def _describe_state(self) -> str:
+        """The facts the buttons depend on, for the log (never the token itself)."""
+        snap = self.local
+        if snap is None:
+            return f"local=unread({self.local_error or 'reading'}) token={'yes' if self.token else 'no'}"
+        st = snap.status
+        url, gh = self._origin()
+        return (f"token={'yes' if self.token else 'no'} verified={'yes' if self.user else 'no'} "
+                f"branch={st.branch} upstream={st.upstream} ahead={st.ahead} behind={st.behind} "
+                f"changes={st.changes} origin={url} github={gh} selected={self.selected.full_name if self.selected else None} "
+                f"acting={self.acting}")
 
     # --------------------------------------------------------------- the buttons
     def commit_all(self, e=None) -> None:
         repo = self.get_repo()
+        log.info("Commit clicked: acting=%s blocked_by=%s", self.acting, self._commit_reason())
         if self.acting or repo is None or self.local is None or self._commit_reason():
             return
         n = self.local.status.changes
@@ -706,13 +818,20 @@ class GitHubPanel:
 
     def push(self, e=None) -> None:
         repo = self.get_repo()
-        if self.acting or repo is None or self._push_reason():
+        reason = self._push_reason()
+        log.info("Push clicked: acting=%s repo=%s blocked_by=%s | %s", self.acting, repo is not None, reason,
+                 self._describe_state())
+        if self.acting or repo is None or reason:
+            if reason and not self.acting:
+                self._notice(f"⚠ Cannot push: {reason}", t.DEL_FG)
+                self.page.update()
             return
         token = self.token
         _, gh = self._origin()
 
         def done(result):
             self._ok(f"{result}" + (f" — github.com/{gh}" if gh else ""))
+            self._remember(self._known(gh))
             self.on_history_changed()
             if self.selected and gh and self.selected.full_name.lower() == gh.lower():
                 self._load_tree(quiet=True)
@@ -741,4 +860,4 @@ class GitHubPanel:
     def _do_link(self, repo: GitRepo, sel: RemoteRepo) -> None:
         # plain URL: the token is never stored in git config
         self._act("Linking…", lambda: repo.set_remote("origin", sel.clone_url),
-                  lambda _: self._ok(f"origin now points to {sel.full_name}"))
+                  lambda _: (self._remember(sel), self._ok(f"origin now points to {sel.full_name}")))
