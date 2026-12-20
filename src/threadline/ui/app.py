@@ -1,6 +1,7 @@
 """THREADLINE prototype UI (Flet). One window, two views: History and Explorer."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import flet as ft
@@ -10,7 +11,10 @@ from ..core.recent import add_recent, load_recent
 from . import theme as t
 from .graph_view import graph_cell
 
-MAX_DIFF_LINES = 400
+log = logging.getLogger("threadline")
+
+MAX_DIFF_LINES = 300   # per expanded file
+MAX_FILES_SHOWN = 100  # per commit
 
 
 def _txt(value: str, **kw) -> ft.Text:
@@ -64,7 +68,7 @@ class ThreadlineApp:
         self.tab_explorer = self._tab_button("Explorer", "explorer")
 
         self.list_view = ft.ListView(expand=True, spacing=0)
-        self.details = ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=8)
+        self.details = ft.ListView(expand=True, spacing=8)
         self.explorer_tree = ft.ListView(expand=True, spacing=0)
         self.explorer_code = ft.ListView(expand=True, spacing=0)
 
@@ -230,9 +234,14 @@ class ThreadlineApp:
             self.row_boxes[prev.hash].update()
         self.row_boxes[commit.hash].bgcolor = t.SELECT_BG
         self.row_boxes[commit.hash].update()
-        self.render_details(commit)
-        if self.view == "explorer":
-            self.render_explorer()
+        try:
+            self.render_details(commit)
+            if self.view == "explorer":
+                self.render_explorer()
+        except Exception as exc:  # never let one bad commit kill the window
+            log.exception("Failed to show commit %s", commit.hash)
+            self.details.controls = [_txt(f"⚠ Could not display this commit: {exc}", color=t.DEL_FG)]
+            self.details.update()
 
     # ---------------------------------------------------------- commit details
     def render_details(self, c: Commit):
@@ -262,39 +271,67 @@ class ThreadlineApp:
             ]),
             ft.Divider(height=1, color=t.BORDER),
         ]
-        for f in files:
-            ctrls.append(self._file_block(c, f))
+        for n, f in enumerate(files[:MAX_FILES_SHOWN]):
+            small = f.additions + f.deletions <= 150
+            ctrls.append(self._file_block(f, expanded=(n == 0 and small)))
+        if len(files) > MAX_FILES_SHOWN:
+            ctrls.append(_txt(f"… and {len(files) - MAX_FILES_SHOWN} more files", size=12, color=t.MUTED))
         self.details.controls = ctrls
         self.details.update()
 
-    def _file_block(self, c: Commit, f: FileDiff) -> ft.Control:
+    def _file_block(self, f: FileDiff, expanded: bool = False) -> ft.Control:
+        """A file header; its diff lines are built only when the user opens it."""
         color = {"A": t.ADD_FG, "D": t.DEL_FG}.get(f.status, "#f2cc60")
+        body = ft.Column(spacing=0, visible=False)
+        chevron = ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18, color=t.MUTED)
+
+        def toggle(e=None):
+            if not body.controls:
+                body.controls = self._diff_controls(f)
+            body.visible = not body.visible
+            chevron.name = ft.Icons.EXPAND_MORE if body.visible else ft.Icons.CHEVRON_RIGHT
+            block.update()
+
         title = ft.Row(spacing=8, controls=[
+            chevron,
             ft.Container(_txt(f.status, size=11, color="#04140c", weight=ft.FontWeight.W_800),
                          bgcolor=color, border_radius=4, padding=ft.Padding.symmetric(horizontal=5)),
-            _txt(f.path, size=13, font_family=t.MONO, expand=True),
+            ft.Container(_txt(f.path, size=13, font_family=t.MONO, no_wrap=True,
+                              overflow=ft.TextOverflow.ELLIPSIS), expand=True, on_click=toggle),
             _txt(f"+{f.additions}", size=12, color=t.ADD_FG),
             _txt(f"−{f.deletions}", size=12, color=t.DEL_FG),
             ft.IconButton(ft.Icons.HISTORY, icon_size=18, icon_color=t.MUTED, tooltip="File history",
                           on_click=lambda e, p=f.path: self.show_file_history(p)),
         ])
-        lines: list[ft.Control] = []
+        block = ft.Container(
+            bgcolor=t.BG, border=ft.Border.all(1, t.BORDER), border_radius=8, padding=8,
+            content=ft.Column(spacing=4, controls=[title, body]),
+        )
+        if expanded:
+            body.controls = self._diff_controls(f)
+            body.visible = True
+            chevron.name = ft.Icons.EXPAND_MORE
+        return block
+
+    @staticmethod
+    def _diff_controls(f: FileDiff) -> list[ft.Control]:
         if f.binary:
-            lines.append(_txt("Binary file", size=12, color=t.MUTED))
+            return [_txt("Binary file", size=12, color=t.MUTED)]
+        out: list[ft.Control] = []
         shown = 0
         for h in f.hunks:
-            lines.append(_txt(h.header, size=11, color="#58a6ff", font_family=t.MONO))
+            if shown >= MAX_DIFF_LINES:
+                break
+            out.append(_txt(h.header, size=11, color="#58a6ff", font_family=t.MONO))
             for l in h.lines:
                 if shown >= MAX_DIFF_LINES:
                     break
                 shown += 1
-                lines.append(self._diff_line(l))
-        if shown >= MAX_DIFF_LINES:
-            lines.append(_txt(f"… truncated at {MAX_DIFF_LINES} lines", size=11, color=t.MUTED))
-        return ft.Container(
-            bgcolor=t.BG, border=ft.Border.all(1, t.BORDER), border_radius=8, padding=8,
-            content=ft.Column(spacing=0, controls=[title, *lines]),
-        )
+                out.append(ThreadlineApp._diff_line(l))
+        total = sum(len(h.lines) for h in f.hunks)
+        if total > shown:
+            out.append(_txt(f"… {total - shown} more lines not shown", size=11, color=t.MUTED))
+        return out
 
     @staticmethod
     def _diff_line(l) -> ft.Control:

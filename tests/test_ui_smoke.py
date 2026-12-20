@@ -55,3 +55,25 @@ def test_starts_on_welcome_screen_and_opens_by_path(repo, tmp_path, monkeypatch)
     assert app.repo is not None and app.root.content is app.main_layout
     from threadline.core.recent import load_recent
     assert load_recent() == [str(app.repo.root)]
+
+
+def test_huge_commit_stays_light(tmp_path, monkeypatch):
+    """A first commit with hundreds of big files must not create thousands of controls."""
+    from conftest import git
+    monkeypatch.setattr(ft.BaseControl, "update", lambda self: None, raising=False)
+    git(tmp_path, "init", "-b", "main")
+    for i in range(250):
+        (tmp_path / f"f{i}.txt").write_text("\n".join(f"line {j}" for j in range(200)))
+    git(tmp_path, "add", "."); git(tmp_path, "commit", "-m", "big import")
+    app = ThreadlineApp(StubPage(), str(tmp_path))
+
+    def count(c):
+        n = 1
+        for attr in ("controls", ):
+            for ch in getattr(c, attr, None) or []:
+                n += count(ch)
+        inner = getattr(c, "content", None)
+        return n + (count(inner) if inner is not None else 0)
+
+    total = sum(count(c) for c in app.details.controls)
+    assert total < 1500, total

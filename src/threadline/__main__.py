@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import logging
+import os
 from pathlib import Path
 
 import flet as ft
@@ -9,7 +11,19 @@ import flet as ft
 from .ui.app import build
 
 
+def _setup_logging() -> Path:
+    """Errors go to ~/.threadline/threadline.log so a crash can always be diagnosed."""
+    home = Path(os.environ.get("THREADLINE_HOME", Path.home() / ".threadline"))
+    home.mkdir(parents=True, exist_ok=True)
+    log_file = home / "threadline.log"
+    logging.basicConfig(filename=log_file, level=logging.INFO, encoding="utf-8",
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    return log_file
+
+
 def main() -> None:
+    log_file = _setup_logging()
+    print(f"THREADLINE log: {log_file}")
     parser = argparse.ArgumentParser(prog="threadline", description="Explore your project's Git history.")
     parser.add_argument("repo", nargs="?", default=None, help="optional: open this repository right away")
     parser.add_argument("--web", action="store_true", help="serve in the browser instead of a desktop window")
