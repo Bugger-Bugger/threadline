@@ -7,7 +7,7 @@ from pathlib import Path
 import flet as ft
 
 from ..core import Commit, FileDiff, GitError, GitRepo, find_git, group_by_day, layout_graph
-from ..core.recent import add_recent, load_recent
+from ..core.recent import add_recent, clear_recent, load_recent
 from . import theme as t
 from .board_view import BoardView
 from .common import refresh as _refresh, txt as _txt
@@ -179,7 +179,10 @@ class ThreadlineApp:
             ft.TextButton(p, icon=ft.Icons.FOLDER_OUTLINED, on_click=lambda e, p=p: self.open_repo(p))
             for p in load_recent()
         ]
-        recent_title = [_txt("Recent", size=12, color=t.MUTED)] if self.welcome_recent.controls else []
+        recent_title = [ft.Row(alignment=ft.MainAxisAlignment.CENTER, spacing=4, controls=[
+            _txt("Recent", size=12, color=t.MUTED),
+            ft.TextButton("Clear", icon=ft.Icons.DELETE_OUTLINE, on_click=self.clear_recent_click)])] \
+            if self.welcome_recent.controls else []
         browse = ft.FilledButton(
             "Open repository", icon=ft.Icons.FOLDER_OPEN, on_click=self.browse, bgcolor=t.ACCENT,
             color="#04140c", height=48) if self.can_browse else None
@@ -197,6 +200,11 @@ class ThreadlineApp:
                 self.welcome_recent,
             ]))
         self.page.update()
+
+    def clear_recent_click(self, e=None):
+        """Forget the list of recently opened projects (the projects themselves are not touched)."""
+        clear_recent()
+        self.show_welcome()
 
     async def browse(self, e=None):
         """Native folder dialog (desktop). The chosen folder is opened right away."""

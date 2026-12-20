@@ -3,7 +3,7 @@ import flet as ft
 import pytest
 from conftest import git
 
-from threadline.core import GitHubError, GitRepo, RemoteEntry, RemoteRepo, load_token
+from threadline.core import GitHubError, GitRepo, RemoteEntry, RemoteRepo, load_history, load_token
 from threadline.ui.app import ThreadlineApp
 
 
@@ -218,7 +218,7 @@ def test_public_repository_opens_without_an_account(repo):
     gh.open_public()
     assert gh.selected.full_name == "torvalds/linux" and gh.opened[0].full_name == "torvalds/linux"
     assert [e for e in rows(app)][0] == "3 files"                      # its files are browsable
-    assert gh.open_field.value == "" and len(gh.repo_list.controls) == 1
+    assert gh.open_field.value == "" and len(gh.repo_list.controls) == 2      # "Saved" header + the repository
     gh._toggle(RemoteEntry("README.md", "blob"))
     assert "content of README.md" in rows(app)
     assert gh.link_btn.visible and gh.push_btn.disabled                  # linking is possible, pushing needs the token
@@ -232,7 +232,7 @@ def test_user_name_lists_their_public_repositories_and_back_returns(repo):
     gh.select_repo(gh.other[0])
     assert gh.selected.full_name == "someone/a"
     gh.back_to_account()
-    assert gh.other_login is None and len(gh.repo_list.controls) == 2
+    assert gh.other_login is None and len(gh.repo_list.controls) == 5    # Saved header + someone/a, "Your repositories" + 2
 
 
 def test_open_public_reports_bad_input_and_missing_repos(repo):
@@ -241,3 +241,97 @@ def test_open_public_reports_bad_input_and_missing_repos(repo):
     assert "owner/name" in gh.notice.value
     gh.open_field.value = "ghost/none"; gh.open_public()
     assert "Not found" in gh.notice.value and gh.selected is None and not gh.opened
+
+
+# ------------------------------------------------------- saved repositories (remembered once)
+def names(gh):
+    out = []
+    def walk(c):
+        v = getattr(c, "value", None)
+        if isinstance(c, ft.Text) and v: out.append(v)
+        for ch in getattr(c, "controls", None) or []: walk(ch)
+        if getattr(c, "content", None) is not None: walk(c.content)
+    for c in gh.repo_list.controls: walk(c)
+    return out
+
+
+def test_repository_opened_by_name_is_saved_once_and_survives_restart(repo):
+    app = make(repo); gh = app.github
+    for _ in range(3):                                                        # opened again and again
+        gh.open_field.value = "torvalds/linux"; gh.open_public()
+    assert [r.full_name for r in load_history()] == ["torvalds/linux"]
+    assert names(gh).count("torvalds/linux") == 1                             # and shown once
+    assert [r.full_name for r in make(repo).github.opened] == ["torvalds/linux"]
+
+
+def test_account_repositories_are_never_listed_or_saved_twice(repo):
+    app = make(repo); gh = app.github
+    gh.open_field.value = "ada/proj"; gh.open_public()                        # saved while no account is connected
+    assert [r.full_name for r in load_history()] == ["ada/proj"]
+    gh.token_field.value = "good"; gh.connect()                               # now it is one of the account's own
+    assert names(gh).count("ada/proj") == 1
+    gh.select_repo(REPOS[0])
+    assert load_history() == []                                               # the saved copy is dropped
+
+
+def test_automatic_origin_match_is_not_saved(repo):
+    GitRepo(repo).set_remote("origin", "https://github.com/ada/proj.git")
+    from threadline.core import save_token
+    save_token("good")
+    app = make(repo); app.switch("github")
+    assert app.github.selected.full_name == "ada/proj" and load_history() == []
+
+
+def test_saved_repository_can_be_forgotten_one_by_one_or_all(repo):
+    app = make(repo); gh = app.github
+    for name in ("a/one", "b/two"):
+        gh.open_field.value = name; gh.open_public()
+    assert [r.full_name for r in load_history()] == ["b/two", "a/one"]
+    gh.forget_repo(gh.opened[0])
+    assert [r.full_name for r in load_history()] == ["a/one"]
+    gh.clear_history_click()
+    gh.page.dialogs[-1].actions[0].on_click(None)                             # Cancel
+    assert len(load_history()) == 1
+    gh.clear_history_click(); gh.page.dialogs[-1].actions[1].on_click(None)   # Forget
+    assert gh.opened == [] and load_history() == []
+
+
+def test_saved_private_repository_needs_the_account(repo):
+    app = make(repo); gh = app.github
+    r = RemoteRepo("ada/secret", None, True, "main", "https://github.com/ada/secret.git", "u")
+    gh.open_saved(r)
+    assert "private" in gh.notice.value and gh.selected is None
+
+
+# ------------------------------------------------------------- push to a branch of your choice
+def _github_repo(repo, tmp_path):
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    r = GitRepo(repo); r.set_remote("origin", str(bare))
+    return r, bare
+
+
+def test_push_goes_to_the_typed_branch_and_is_remembered(repo, tmp_path, monkeypatch):
+    app = make(repo); gh = app.github
+    gh.token_field.value = "good"; gh.connect()
+    calls = []
+    monkeypatch.setattr(GitRepo, "push", lambda self, remote="origin", token=None, timeout=0, branch=None:
+                        calls.append(branch) or "Pushed")
+    GitRepo(repo).set_remote("origin", "https://github.com/ada/proj.git")
+    gh.refresh_local()
+    gh.push()
+    assert calls == [None]                                                    # empty field: current branch
+    gh.target_field.value = "feature/login"; gh._target_changed(); gh.push()
+    assert calls == [None, "feature/login"]
+    from threadline.core import load_push_branch
+    assert load_push_branch(GitRepo(repo).root) == "feature/login"
+    again = make(repo).github                                                 # restart: the field is filled again
+    assert again.target_field.value == "feature/login"
+
+
+def test_invalid_branch_name_blocks_push_with_a_reason(repo):
+    app = make(repo); gh = app.github
+    gh.token_field.value = "good"; gh.connect()
+    GitRepo(repo).set_remote("origin", "https://github.com/ada/proj.git"); gh.refresh_local()
+    gh.target_field.value = "bad name"; gh._target_changed()
+    assert gh.push_btn.disabled and "not a valid branch name" in gh.push_why.value
