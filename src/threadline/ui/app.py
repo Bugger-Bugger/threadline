@@ -6,6 +6,7 @@ from pathlib import Path
 import flet as ft
 
 from ..core import Commit, FileDiff, GitError, GitRepo, layout_graph
+from ..core.recent import add_recent, load_recent
 from . import theme as t
 from .graph_view import graph_cell
 
@@ -30,7 +31,7 @@ def _ref_chip(ref: str) -> ft.Container:
 
 
 class ThreadlineApp:
-    def __init__(self, page: ft.Page, repo_path: str):
+    def __init__(self, page: ft.Page, repo_path: str | None = None):
         self.page = page
         self.repo: GitRepo | None = None
         self.commits: list[Commit] = []
@@ -44,9 +45,20 @@ class ThreadlineApp:
         page.bgcolor = t.BG
         page.padding = 0
 
+        # A native folder dialog only exists in the desktop app; in a browser the user types a path.
+        self.can_browse = not getattr(page, "web", False)
+        self.picker = ft.FilePicker() if self.can_browse else None
+        if self.picker is not None:
+            page.services.append(self.picker)
+
         self.path_field = ft.TextField(
-            value=repo_path, hint_text="Path to a git repository", expand=True, dense=True,
+            value=repo_path or "", hint_text="Path to a git repository", expand=True, dense=True,
             text_size=13, border_color=t.BORDER, color=t.TEXT, on_submit=lambda e: self.open_repo())
+        self.welcome_field = ft.TextField(
+            hint_text="…or paste a folder path and press Enter", width=460, text_size=13,
+            border_color=t.BORDER, color=t.TEXT, on_submit=lambda e: self.open_repo(self.welcome_field.value))
+        self.welcome_error = _txt("", size=12, color=t.DEL_FG)
+        self.welcome_recent = ft.Column(spacing=4)
         self.status = _txt("", size=12, color=t.MUTED)
         self.tab_history = self._tab_button("History", "history")
         self.tab_explorer = self._tab_button("Explorer", "explorer")
@@ -68,12 +80,17 @@ class ThreadlineApp:
         ])
         self.body = ft.Container(content=self.history_view, expand=True)
 
-        page.add(ft.Column(expand=True, spacing=0, controls=[
+        self.main_layout = ft.Column(expand=True, spacing=0, controls=[
             self._header(), ft.Divider(height=1, color=t.BORDER), self.body,
             ft.Divider(height=1, color=t.BORDER),
             ft.Container(self.status, padding=ft.Padding.symmetric(horizontal=14, vertical=6)),
-        ]))
-        self.open_repo()
+        ])
+        self.root = ft.Container(expand=True)
+        page.add(self.root)
+        if repo_path:
+            self.open_repo(repo_path)
+        else:
+            self.show_welcome()
 
     # ----------------------------------------------------------------- chrome
     def _header(self) -> ft.Control:
@@ -85,8 +102,9 @@ class ThreadlineApp:
             padding=ft.Padding.symmetric(horizontal=14, vertical=10), bgcolor=t.PANEL,
             content=ft.Row(spacing=12, controls=[
                 logo, self.path_field,
-                ft.FilledButton("Open", icon=ft.Icons.FOLDER_OPEN, on_click=lambda e: self.open_repo(),
-                                bgcolor=t.ACCENT, color="#04140c"),
+                *([ft.FilledButton("Browse…", icon=ft.Icons.FOLDER_OPEN, on_click=self.browse,
+                                   bgcolor=t.ACCENT, color="#04140c")] if self.can_browse else []),
+                ft.OutlinedButton("Open", on_click=lambda e: self.open_repo()),
                 self.tab_history, self.tab_explorer,
             ]))
 
@@ -109,21 +127,71 @@ class ThreadlineApp:
         self.status.value = message
         self.page.update()
 
-    # ------------------------------------------------------------ open a repo
-    def open_repo(self):
-        path = Path(self.path_field.value.strip() or ".").expanduser()
-        try:
-            self.repo = GitRepo(path)
-        except GitError as exc:
-            self.say(f"⚠ {exc}")
+    # ------------------------------------------------------------ welcome screen
+    def show_welcome(self):
+        self.welcome_recent.controls = [
+            ft.TextButton(p, icon=ft.Icons.FOLDER_OUTLINED, on_click=lambda e, p=p: self.open_repo(p))
+            for p in load_recent()
+        ]
+        recent_title = [_txt("Recent", size=12, color=t.MUTED)] if self.welcome_recent.controls else []
+        browse = ft.FilledButton(
+            "Open repository", icon=ft.Icons.FOLDER_OPEN, on_click=self.browse, bgcolor=t.ACCENT,
+            color="#04140c", height=48) if self.can_browse else None
+        self.root.content = ft.Container(expand=True, alignment=ft.Alignment.CENTER, content=ft.Column(
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER, alignment=ft.MainAxisAlignment.CENTER,
+            scroll=ft.ScrollMode.AUTO, spacing=14, controls=[
+                ft.Icon(ft.Icons.ACCOUNT_TREE, color=t.ACCENT, size=56),
+                _txt("THREADLINE", size=30, weight=ft.FontWeight.W_800),
+                _txt("Explore the history of your project", size=14, color=t.MUTED),
+                ft.Container(height=8),
+                *([browse] if browse else []),
+                self.welcome_field,
+                self.welcome_error,
+                *recent_title,
+                self.welcome_recent,
+            ]))
+        self.page.update()
+
+    async def browse(self, e=None):
+        """Native folder dialog (desktop). The chosen folder is opened right away."""
+        if self.picker is None:
             return
-        self.commits = self.repo.commits(limit=300)
+        path = await self.picker.get_directory_path(dialog_title="Choose a Git repository folder")
+        if path:
+            self.open_repo(path)
+
+    # ------------------------------------------------------------ open a repo
+    def _fail(self, message: str):
+        if self.repo is None:                  # still on the welcome screen
+            self.welcome_error.value = f"⚠ {message}"
+            self.page.update()
+        else:
+            self.say(f"⚠ {message}")
+
+    def open_repo(self, path: str | None = None):
+        raw = (path if path is not None else self.path_field.value).strip()
+        if not raw:
+            self._fail("Choose a folder first")
+            return
+        try:
+            repo = GitRepo(Path(raw).expanduser())
+        except (GitError, OSError) as exc:
+            self._fail(str(exc))
+            return
+        self.repo = repo
+        add_recent(repo.root)
+        self.path_field.value = str(repo.root)
+        self.welcome_error.value = ""
+        self.commits = repo.commits(limit=300)
         self.selected = None
+        self.view = "history"
+        self.body.content = self.history_view
         self._paint_tabs()
         self.render_list()
         self.details.controls = [_txt("Select a commit to see its changes", color=t.MUTED)]
-        branches = [b for b in self.repo.branches() if not b.is_remote]
-        self.say(f"{self.repo.name} · {len(self.commits)} commits · {len(branches)} branches")
+        branches = [b for b in repo.branches() if not b.is_remote]
+        self.status.value = f"{repo.name} · {len(self.commits)} commits · {len(branches)} branches"
+        self.root.content = self.main_layout
         self.page.update()
         if self.commits:
             self.select(self.commits[0])

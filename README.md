@@ -24,10 +24,18 @@ a commit explorer, per-file history and line-by-line diffs. It reads Git history
 ```bash
 git clone <this repo> && cd threadline
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,web]"
+pip install -e ".[web]"
 
-python -m threadline /path/to/any/git/repo          # desktop window
-python -m threadline /path/to/any/git/repo --web    # in the browser (handy from a phone)
+python -m threadline          # opens the app — then click “Open repository” and pick a folder
+```
+
+That's it: the repository is chosen **inside the app** (folder dialog, a pasted path, or the recent list).
+Optionally pass a path to open it straight away: `python -m threadline /path/to/repo`.
+
+Running in a browser (e.g. from a phone or a cloud IDE, where a native folder dialog isn't available):
+
+```bash
+python -m threadline --web    # then open http://localhost:8550 and paste a folder path
 ```
 
 Requirements: Python 3.10+ and `git` on your `PATH`.
@@ -35,9 +43,11 @@ Requirements: Python 3.10+ and `git` on your `PATH`.
 ## Project layout
 
 ```
+main.py            # `python main.py` / `flet run`
 src/threadline/
   core/            # no UI here — easy to test and reuse on every platform
     models.py      # dataclasses: Commit, Branch, FileDiff, Hunk, DiffLine
+    recent.py      # recently opened repositories
     git_repo.py    # reads history through the git CLI, parses diffs
     graph.py       # Branch Tree layout: lane per commit + lines to draw
   ui/              # Flet interface
@@ -72,4 +82,4 @@ MIT
 
 THREADLINE — инструмент для исследования истории разработки: дерево веток, просмотр проекта на любом коммите,
 история отдельных файлов и построчные диффы. Читает историю Git напрямую, без слежения за файловой системой
-(поэтому никаких бесконечных событий `watchdog`). Запуск: `python -m threadline путь/к/репозиторию` (`--web` — в браузере).
+(поэтому никаких бесконечных событий `watchdog`). Запуск: `python -m threadline`, затем кнопка «Open repository» и выбор папки (`--web` — в браузере, путь вводится вручную).
