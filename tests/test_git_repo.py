@@ -64,3 +64,13 @@ def test_missing_git_gives_clear_error(repo, monkeypatch):
 def test_missing_folder(tmp_path):
     with pytest.raises(GitError, match="does not exist"):
         GitRepo(tmp_path / "nope")
+
+
+def test_threadline_git_override(repo, monkeypatch):
+    import shutil
+    import threadline.core.git_repo as gr
+    real = shutil.which("git")
+    monkeypatch.setattr(gr.shutil, "which", lambda name: None)
+    monkeypatch.setattr(gr, "_WINDOWS_GIT_PATHS", ())
+    monkeypatch.setenv("THREADLINE_GIT", real)
+    assert GitRepo(repo).commits()

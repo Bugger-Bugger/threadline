@@ -34,6 +34,9 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no flashing console o
 
 def find_git() -> str:
     """Path to the git executable, or GitError with install instructions."""
+    override = os.environ.get("THREADLINE_GIT")      # explicit path always wins
+    if override and os.path.isfile(override):
+        return override
     exe = shutil.which("git")
     if exe:
         return exe
@@ -42,7 +45,8 @@ def find_git() -> str:
             return candidate
     raise GitError(
         "Git was not found. Install it from https://git-scm.com/downloads "
-        "and restart THREADLINE (open a new terminal so PATH is refreshed)."
+        "and restart THREADLINE (open a new terminal so PATH is refreshed), "
+        "or set the THREADLINE_GIT environment variable to the full path of git.exe."
     )
 
 
