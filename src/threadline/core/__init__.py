@@ -4,10 +4,10 @@ from .groups import DayGroup, group_by_day
 from .graph import GraphRow, layout_graph
 from .tree_layout import DayNode, Link, Rect, TreeLayout, TreeMetrics, layout_tree
 from .github import GitHubClient, GitHubError, GitHubUser, RemoteEntry, RemoteRepo, clear_token, load_token, parse_github_url, parse_repo_ref, save_token
-from .models import Branch, Commit, DiffLine, FileDiff, Hunk, RepoStatus
+from .models import Branch, Commit, DiffLine, FileDiff, Hunk, RepoSnapshot, RepoStatus
 
 __all__ = [
-    "Branch", "Commit", "DiffLine", "FileDiff", "GitError", "GitRepo", "find_git", "RepoStatus",
+    "Branch", "Commit", "DiffLine", "FileDiff", "GitError", "GitRepo", "find_git", "RepoSnapshot", "RepoStatus",
     "GitHubClient", "GitHubError", "GitHubUser", "RemoteEntry", "RemoteRepo", "clear_token", "load_token",
     "parse_github_url", "parse_repo_ref", "save_token",
     "CommitTree", "CommitTreeMetrics", "TreeEdge", "TreeNode", "fold_runs", "layout_commit_tree",

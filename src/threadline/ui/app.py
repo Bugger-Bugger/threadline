@@ -44,6 +44,7 @@ class ThreadlineApp:
         self.row_boxes: dict[str, ft.Container] = {}
         self.view = "history"
         self.explorer_file: str | None = None
+        self._explorer_for: str | None = None      # commit the Explorer is currently drawn for
 
         page.title = "THREADLINE"
         page.theme_mode = ft.ThemeMode.DARK
@@ -158,8 +159,8 @@ class ThreadlineApp:
         self.body.content = {"history": self.history_view, "explorer": self.explorer_view,
                              "github": self.github_view}[key]
         self._paint_tabs()
-        if key == "explorer":
-            self.render_explorer()
+        if key == "explorer" and (not self.selected or self._explorer_for != self.selected.hash):
+            self.render_explorer(update=False)     # redrawn only when the commit changed: quick tab flips stay cheap
         elif key == "github":
             self.github.on_show()
         self.page.update()
@@ -445,10 +446,11 @@ class ThreadlineApp:
             self.say("That commit is outside the loaded range")
 
     # ---------------------------------------------------------------- explorer
-    def render_explorer(self):
+    def render_explorer(self, update: bool = True):
         if not (self.repo and self.selected):
             return
         c = self.selected
+        self._explorer_for = c.hash
         paths = self.repo.tree(c.hash)
         self.explorer_tree.controls = [
             ft.Container(
@@ -462,13 +464,14 @@ class ThreadlineApp:
             for p in paths
         ]
         if self.explorer_file in paths:
-            self.open_explorer_file(self.explorer_file, rebuild_tree=False)
+            self.open_explorer_file(self.explorer_file, rebuild_tree=False, update=update)
         else:
             self.explorer_file = None
             self.explorer_code.controls = [_txt(f"Project at {c.short} — {len(paths)} files. Pick a file.", color=t.MUTED)]
-        self.page.update()
+            if update:
+                self.page.update()
 
-    def open_explorer_file(self, path: str, rebuild_tree: bool = True):
+    def open_explorer_file(self, path: str, rebuild_tree: bool = True, update: bool = True):
         assert self.repo and self.selected
         self.explorer_file = path
         text = self.repo.read_file(self.selected.hash, path)
@@ -482,8 +485,8 @@ class ThreadlineApp:
                 ]) for i, line in enumerate(text.splitlines()[:1500], 1)
             ]
         if rebuild_tree:
-            self.render_explorer()
-        else:
+            self.render_explorer(update=update)
+        elif update:
             self.page.update()
 
 

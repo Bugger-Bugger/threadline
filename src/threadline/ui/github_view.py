@@ -1,7 +1,12 @@
 """The GitHub section: link an account, browse repositories and their files,
-commit everything and push the current branch to the linked repository."""
+commit everything and push the current branch to the linked repository.
+
+Threading rule (Flet has no lock around updates): git and network calls run in worker threads
+(`asyncio.to_thread`) and must not touch controls; everything that changes the UI runs on the event loop.
+"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections import defaultdict
@@ -10,7 +15,7 @@ from typing import Callable
 import flet as ft
 
 from ..core import (GitError, GitHubClient, GitHubError, GitHubUser, GitRepo, RemoteEntry, RemoteRepo,
-                    RepoStatus, clear_token, load_token, parse_github_url, parse_repo_ref, save_token)
+                    RepoSnapshot, clear_token, load_token, parse_github_url, parse_repo_ref, save_token)
 from . import theme as t
 from .common import refresh, txt
 from .split_pane import SplitPane
@@ -50,10 +55,13 @@ class GitHubPanel:
         self.expanded: set[str] = set()
         self.preview_open: set[str] = set()
         self.preview_cache: dict[str, tuple[str, str]] = {}
-        self.status: RepoStatus | None = None
-        self.busy = False
-        self._followups: list[Callable[[], None]] = []
-        self._progress = ""
+        self.local: RepoSnapshot | None = None            # last read of the working copy
+        self.local_error: str | None = None
+        self.acting = False                               # a commit / push / link is running
+        self._loads = 0                                   # loads in flight (they never block the buttons)
+        self._refreshing = False
+        self._refresh_again = False
+        self._want_auto = True                            # preselect the repository that origin points to
 
         self.launcher = ft.UrlLauncher()
         page.services.append(self.launcher)
@@ -121,60 +129,119 @@ class GitHubPanel:
         self.render_account()
         self.render_repos()
         self.render_repo_header()
-        self.refresh_local(update=False)
+        self._paint_local()
 
     # ------------------------------------------------------------------ plumbing
-    def _bg(self, label: str, work: Callable[[], object], done: Callable[[object], None] | None = None) -> None:
-        """Run `work` off the UI thread (git push and GitHub calls can take seconds)."""
-        if self.busy:
+    def _spawn(self, work: Callable[[], object], done: Callable[[object], None],
+               fail: Callable[[str], None]) -> None:
+        """Run `work` in a worker thread; `done(result)` or `fail(message)` then runs on the UI loop.
+
+        `work` must not touch controls. Without a running Flet page (tests) everything runs inline."""
+        def guarded():
+            try:
+                return "ok", work()
+            except (GitError, GitHubError) as exc:
+                return "err", str(exc)
+            except Exception as exc:                      # never let a worker die silently
+                log.exception("GitHub tab: background work failed")
+                return "err", f"Unexpected error: {exc}"
+
+        def settle(outcome):
+            kind, value = outcome
+            done(value) if kind == "ok" else fail(value)
+
+        run_task = getattr(self.page, "run_task", None)
+        if run_task is None:
+            settle(guarded())
             return
-        self.busy = True
-        self.ring.visible = True
-        self._progress = label
-        self.notice.value, self.notice.color = label, t.MUTED
-        self.render_account()
+
+        async def task():
+            settle(await asyncio.to_thread(guarded))
+
+        run_task(task)
+
+    def _notice(self, message: str, color: str = t.MUTED) -> None:
+        self.notice.value, self.notice.color = message, color
+
+    def _ok(self, message: str) -> None:
+        self._notice(f"✓ {message}", t.ADD_FG)
+
+    def _sync_ring(self) -> None:
+        self.ring.visible = self.acting or self._loads > 0
+
+    def _load(self, label: str, work: Callable[[], object], done: Callable[[object], None],
+              quiet: bool = False) -> None:
+        """A read (account, repositories, files). Several can run at once and none of them blocks a button;
+        a result that is no longer wanted is dropped by `done` itself."""
+        self._loads += 1
+        if not quiet:                                     # quiet: a refresh that must not hide a ✓ message
+            self._notice(label)
+        self._sync_ring()
+        self.page.update()
+
+        def finish(error: str | None = None) -> None:
+            self._loads -= 1
+            if error:
+                self._notice(f"⚠ {error}", t.DEL_FG)
+            elif not quiet and self.notice.value == label:   # nothing replaced the "Loading…" text
+                self._notice("")
+            self._sync_ring()
+            self.render_account()
+            self._paint_buttons()
+            self.page.update()
+
+        def ok(result):
+            try:
+                done(result)
+            except Exception as exc:
+                log.exception("GitHub tab: could not show a result")
+                finish(f"Unexpected error: {exc}")
+            else:
+                finish()
+
+        self._spawn(work, ok, finish)
+
+    def _act(self, label: str, action: Callable[[], object], done: Callable[[object], None]) -> None:
+        """commit / push / link: one at a time. The new git state is read in the same worker, so the
+        buttons are right the moment the action is over."""
+        repo = self.get_repo()
+        if self.acting or repo is None:
+            return
+        self.acting = True
+        self._notice(label)
+        self._sync_ring()
         self._paint_buttons()
         self.page.update()
 
-        def job():
+        def work():
+            value = action()
             try:
-                result = work()
-            except (GitError, GitHubError) as exc:
-                self._finish(error=str(exc))
-                return
-            except Exception as exc:            # never leave the buttons disabled
-                log.exception("GitHub action failed")
-                self._finish(error=f"Unexpected error: {exc}")
-                return
+                return value, repo.snapshot()
+            except GitError:
+                return value, None
+
+        def finish(error: str | None = None, snapshot: RepoSnapshot | None = None) -> None:
+            self.acting = False
+            if snapshot is not None and repo is self.get_repo():
+                self.local, self.local_error = snapshot, None
+            if error:
+                self._notice(f"⚠ {error}", t.DEL_FG)
+                self.refresh_local()                      # the state may have changed anyway
+            self._sync_ring()
+            self._paint_local()
+            self.page.update()
+
+        def ok(result):
+            value, snapshot = result
+            finish(snapshot=snapshot)
             try:
-                if done:
-                    done(result)
+                done(value)
             except Exception as exc:
-                log.exception("GitHub action: follow-up failed")
-                self._finish(error=f"Unexpected error: {exc}")
-                return
-            self._finish()
+                log.exception("GitHub tab: follow-up failed")
+                self._notice(f"⚠ Unexpected error: {exc}", t.DEL_FG)
+            self.page.update()
 
-        spawn = getattr(self.page, "run_thread", None)
-        spawn(job) if spawn else job()
-
-    def _finish(self, error: str | None = None) -> None:
-        self.busy = False
-        self.ring.visible = False
-        if error:
-            self.notice.value, self.notice.color = f"⚠ {error}", t.DEL_FG
-        elif self.notice.value == self._progress:       # nothing replaced the "Loading…" text: clear it
-            self.notice.value = ""
-        self.render_account()
-        self.refresh_local(update=False)
-        self.page.update()
-        followups, self._followups = self._followups, []
-        for fn in followups:                    # e.g. open the repository that matches origin
-            fn()
-
-    def _later(self, fn: Callable[[], None]) -> None:
-        """Run `fn` now, or right after the running action finishes."""
-        self._followups.append(fn) if self.busy else fn()
+        self._spawn(work, ok, lambda msg: finish(error=msg))
 
     def _api(self) -> GitHubClient:
         return self.client or self.client_factory("")      # no token: public repositories only
@@ -185,23 +252,21 @@ class GitHubPanel:
         pool = [*self.repos, *self.opened, *self.other, *([self.selected] if self.selected else [])]
         return next((r for r in pool if r.full_name.lower() == full_name.lower()), None)
 
-    def _ok(self, message: str) -> None:
-        self.notice.value, self.notice.color = f"✓ {message}", t.ADD_FG
-
     # ------------------------------------------------------------------- showing
     def on_show(self) -> None:
-        """Called when the GitHub tab is opened."""
+        """Called when the GitHub tab is opened. Cheap: the slow parts run in the background."""
         self.refresh_local()
-        if self.token and not self.repos_loaded and not self.busy:
+        if self.token and not self.repos_loaded and not self._loads:
             self._load_account()
 
     def on_repo_changed(self) -> None:
         """A different local repository was opened."""
-        self.status = None
+        self.local, self.local_error = None, None
         self.message_field.value = ""
-        self.notice.value = ""
-        self.refresh_local(update=False)
-        self._later(self._select_matching_origin)
+        self._notice("")
+        self._want_auto = True
+        self._paint_local()
+        self.refresh_local()
 
     # ------------------------------------------------------------------- account
     def render_account(self) -> None:
@@ -218,7 +283,8 @@ class GitHubPanel:
         elif self.token:
             self.account_box.content = ft.Row(spacing=8, controls=[
                 ft.Icon(ft.Icons.CIRCLE, size=10, color="#f2cc60"),
-                txt("Token saved — checking…" if self.busy else "Token saved but not verified", size=13, expand=True),
+                txt("Token saved — checking…" if self._loads else "Token saved but not verified", size=13,
+                    expand=True),
                 ft.TextButton("Retry", on_click=lambda e: self._load_account()),
                 ft.TextButton("Forget", on_click=self.disconnect)])
         else:
@@ -239,7 +305,7 @@ class GitHubPanel:
     def connect(self, e=None) -> None:
         token = (self.token_field.value or "").strip()
         if not token:
-            self.notice.value, self.notice.color = "⚠ Paste a token first", t.DEL_FG
+            self._notice("⚠ Paste a token first", t.DEL_FG)
             self.page.update()
             return
         client = self.client_factory(token)
@@ -255,7 +321,7 @@ class GitHubPanel:
             self._set_repos(repos)
             self._ok(f"Connected as {user.login} · {len(repos)} repositories")
 
-        self._bg("Checking the token…", work, done)
+        self._load("Checking the token…", work, done)
 
     def _load_account(self) -> None:
         """Verify the saved token and load the repository list."""
@@ -271,7 +337,7 @@ class GitHubPanel:
             self.client, self.user = client, user
             self._set_repos(repos)
 
-        self._bg("Loading your repositories…", work, done)
+        self._load("Loading your repositories…", work, done)
 
     def disconnect(self, e=None) -> None:
         clear_token()
@@ -279,14 +345,15 @@ class GitHubPanel:
         self.repos, self.repos_loaded, self.selected = [], False, None
         self.entries, self.branch = [], None
         self.render_account(); self.render_repos(); self.render_repo_header(); self.render_tree()
-        self.notice.value, self.notice.color = "Disconnected — the saved token was deleted", t.MUTED
-        self.refresh_local()
+        self._notice("Disconnected — the saved token was deleted")
+        self._paint_buttons()
+        self.page.update()
 
     def _set_repos(self, repos: list[RemoteRepo]) -> None:
         self.repos, self.repos_loaded = repos, True
         self.render_account()
         self.render_repos()
-        self._later(self._select_matching_origin)
+        self._select_matching_origin()
 
     # -------------------------------------------------------------- repositories
     def render_repos(self) -> None:
@@ -327,7 +394,7 @@ class GitHubPanel:
         """Open a public repository by name or link, or list the public repositories of a user."""
         ref = parse_repo_ref(self.open_field.value or "")
         if ref is None:
-            self.notice.value, self.notice.color = "⚠ Type owner/name, a github.com link, or a user name", t.DEL_FG
+            self._notice("⚠ Type owner/name, a github.com link, or a user name", t.DEL_FG)
             self.page.update()
             return
         kind, name = ref
@@ -339,9 +406,9 @@ class GitHubPanel:
                 self.other_login = None
                 self.open_field.value = ""
                 self.render_repos()
-                self._later(lambda: self.select_repo(repo))
+                self.select_repo(repo)
 
-            self._bg(f"Looking for {name}…", lambda: api.repo(name), done)
+            self._load(f"Looking for {name}…", lambda: api.repo(name), done)
         else:
             def done(repos):
                 self.other, self.other_login = repos, name
@@ -349,34 +416,32 @@ class GitHubPanel:
                 self.render_repos()
                 self._ok(f"{len(repos)} public repositories of {name}")
 
-            self._bg(f"Looking for {name}…", lambda: api.user_repos(name), done)
+            self._load(f"Looking for {name}…", lambda: api.user_repos(name), done)
 
     def back_to_account(self, e=None) -> None:
         self.other, self.other_login = [], None
         self.render_repos()
 
-    def select_repo(self, repo: RemoteRepo, branch: str | None = None) -> None:
-        if self.busy:
-            return
+    def select_repo(self, repo: RemoteRepo, branch: str | None = None, quiet: bool = False) -> None:
+        self._want_auto = False                      # the user chose: stop preselecting by origin
         self.selected = repo
         self.branch = branch or repo.default_branch
         self.entries, self.expanded, self.preview_open, self.preview_cache = [], set(), set(), {}
         self.render_repos(); self.render_repo_header(); self.render_tree()
-        self.refresh_local(update=False)
-        self._load_tree(branches=True)
+        self._paint_local()
+        self._load_tree(branches=True, quiet=quiet)
 
     def _select_matching_origin(self) -> None:
-        """When the local project's origin is one of the account's repositories, show that one."""
-        repo = self.get_repo()
-        if not (repo and self.repos):
+        """Once per opened project: show the account repository that origin points to."""
+        if not (self._want_auto and self.local and self.repos):
             return
-        origin = repo.remotes().get("origin")
+        origin = self.local.remotes.get("origin")
         full = parse_github_url(origin) if origin else None
         match = next((r for r in self.repos if full and r.full_name.lower() == full.lower()), None)
-        if match and (self.selected is None or self.selected.full_name != match.full_name):
-            self.select_repo(match)
+        if match:
+            self.select_repo(match, quiet=True)      # automatic: must not hide a ✓ / ⚠ message
 
-    def _load_tree(self, branches: bool = False) -> None:
+    def _load_tree(self, branches: bool = False, quiet: bool = False) -> None:
         if not (self.selected and self.branch):
             return
         client, repo, branch = self._api(), self.selected, self.branch
@@ -397,7 +462,7 @@ class GitHubPanel:
             self.render_repo_header()
             self.render_tree()
 
-        self._bg(f"Reading {repo.full_name}@{branch}…", work, done)
+        self._load(f"Reading {repo.full_name}@{branch}…", work, done, quiet)
 
     def _on_branch(self, e) -> None:
         value = getattr(e.control, "value", None)
@@ -513,7 +578,7 @@ class GitHubPanel:
                 self.preview_cache[path] = result
                 self.render_tree()
 
-        self._bg(f"Opening {path}…", work, done)
+        self._load(f"Opening {path}…", work, done)
 
     def _preview(self, path: str, depth: int) -> ft.Control:
         kind, text = self.preview_cache.get(path, ("wait", ""))
@@ -533,31 +598,50 @@ class GitHubPanel:
                             content=ft.Column(spacing=0, controls=body))
 
     # ------------------------------------------------------------- local project
-    def refresh_local(self, e=None, update: bool = True) -> None:
+    def refresh_local(self, e=None) -> None:
+        """Re-read the working copy in the background. Calls made while a read runs are merged into one more."""
         repo = self.get_repo()
         if repo is None:
-            self.status = None
-            self.local_title.value, self.local_info.value, self.local_status.value = "No project open", "", ""
-            self._paint_buttons()
-        else:
-            self.local_title.value = repo.name
-            try:
-                self.status = repo.status()
-            except GitError as exc:
-                self.status = None
-                self.local_status.value, self.local_status.color = f"⚠ {exc}", t.DEL_FG
-            else:
-                self._paint_local(repo, self.status)
-        if update:
+            self.local, self.local_error = None, None
+            self._paint_local()
             self.page.update()
+            return
+        if self._refreshing:
+            self._refresh_again = True
+            return
+        self._refreshing = True
 
-    def _origin(self, repo: GitRepo) -> tuple[str | None, str | None]:
+        def finish(snapshot: RepoSnapshot | None, error: str | None = None) -> None:
+            self._refreshing = False
+            if repo is self.get_repo():
+                self.local, self.local_error = snapshot, error
+                self._select_matching_origin()
+                self._paint_local()
+                self.page.update()
+            if self._refresh_again:
+                self._refresh_again = False
+                self.refresh_local()
+
+        self._spawn(repo.snapshot, lambda snap: finish(snap), lambda msg: finish(None, msg))
+
+    def _origin(self) -> tuple[str | None, str | None]:
         """(origin URL without credentials, 'owner/name' when it is a GitHub repository)."""
-        url = repo.remotes().get("origin")
+        url = self.local.remotes.get("origin") if self.local else None
         return (_hide_credentials(url) if url else None), (parse_github_url(url) if url else None)
 
-    def _paint_local(self, repo: GitRepo, st: RepoStatus) -> None:
-        url, gh = self._origin(repo)
+    def _paint_local(self) -> None:
+        repo, snap = self.get_repo(), self.local
+        self.local_title.value = repo.name if repo else "No project open"
+        if snap is None:
+            self.local_info.value = ""
+            self.local_status.value = f"⚠ {self.local_error}" if self.local_error else (
+                "Reading git status…" if repo else "")
+            self.local_status.color = t.DEL_FG if self.local_error else t.MUTED
+            self.link_btn.visible = False
+            self._paint_buttons()
+            return
+        st = snap.status
+        url, gh = self._origin()
         branch = st.branch or "detached HEAD"
         track = ""
         if st.upstream:
@@ -566,7 +650,6 @@ class GitHubPanel:
         self.local_info.value = f"branch {branch}{track} · {remote}"
         self.local_status.value = st.summary
         self.local_status.color = t.DEL_FG if st.conflicts else t.TEXT if st.changes else t.ADD_FG
-
         sel = self.selected
         differs = sel is not None and (gh is None or gh.lower() != sel.full_name.lower())
         self.link_btn.visible = differs
@@ -575,23 +658,20 @@ class GitHubPanel:
         self._paint_buttons()
 
     def _commit_reason(self) -> str | None:
-        repo, st = self.get_repo(), self.status
-        if repo is None or st is None:
-            return "Open a project first"
-        return repo.why_cannot_commit(st)
+        if self.local is None:
+            return self.local_error or ("Reading git status…" if self.get_repo() else "Open a project first")
+        return self.local.commit_reason
 
     def _push_reason(self) -> str | None:
-        repo, st = self.get_repo(), self.status
-        if repo is None or st is None:
-            return "Open a project first"
+        if self.local is None:
+            return self.local_error or ("Reading git status…" if self.get_repo() else "Open a project first")
         if not self.token:
             return "Connect your GitHub account first"
-        url, gh = self._origin(repo)
+        url, gh = self._origin()
         if url is not None and gh is None:
             return "origin is not a GitHub repository — link one with the button on the left"
-        reason = repo.why_cannot_push("origin", st)
-        if reason:
-            return reason
+        if self.local.push_reason:
+            return self.local.push_reason
         match = self._known(gh)
         if match and not match.can_push:
             return f"Your account has no write access to {match.full_name}"
@@ -599,22 +679,22 @@ class GitHubPanel:
 
     def _paint_buttons(self) -> None:
         commit_why, push_why = self._commit_reason(), self._push_reason()
-        self.commit_btn.disabled = self.busy or commit_why is not None
-        self.push_btn.disabled = self.busy or push_why is not None
-        self.link_btn.disabled = self.busy
+        self.commit_btn.disabled = self.acting or commit_why is not None
+        self.push_btn.disabled = self.acting or push_why is not None
+        self.link_btn.disabled = self.acting
         self.commit_why.value = commit_why or ""
         extra = ""
-        if push_why is None and self.status and self.status.changes:
-            extra = f"{self.status.changes} uncommitted file(s) will not be pushed — commit first"
+        if push_why is None and self.local and self.local.status.changes:
+            extra = f"{self.local.status.changes} uncommitted file(s) will not be pushed — commit first"
         self.push_why.value = push_why or extra
         self.commit_why.visible, self.push_why.visible = bool(commit_why), bool(push_why or extra)
 
     # --------------------------------------------------------------- the buttons
     def commit_all(self, e=None) -> None:
-        repo, st = self.get_repo(), self.status
-        if self.busy or repo is None or st is None or self._commit_reason():
+        repo = self.get_repo()
+        if self.acting or repo is None or self.local is None or self._commit_reason():
             return
-        n = st.changes
+        n = self.local.status.changes
         message = (self.message_field.value or "").strip() or f"Update {n} file{'s' if n != 1 else ''}"
 
         def done(short):
@@ -622,28 +702,28 @@ class GitHubPanel:
             self._ok(f"Committed {short}: {message}")
             self.on_history_changed()
 
-        self._bg("Committing…", lambda: repo.commit_all(message), done)
+        self._act("Committing…", lambda: repo.commit_all(message), done)
 
     def push(self, e=None) -> None:
         repo = self.get_repo()
-        if self.busy or repo is None or self._push_reason():
+        if self.acting or repo is None or self._push_reason():
             return
         token = self.token
-        _, gh = self._origin(repo)
+        _, gh = self._origin()
 
         def done(result):
             self._ok(f"{result}" + (f" — github.com/{gh}" if gh else ""))
             self.on_history_changed()
             if self.selected and gh and self.selected.full_name.lower() == gh.lower():
-                self._load_tree()
+                self._load_tree(quiet=True)
 
-        self._bg("Pushing…", lambda: repo.push("origin", token=token), done)
+        self._act("Pushing…", lambda: repo.push("origin", token=token), done)
 
     def link_origin(self, e=None) -> None:
         repo, sel = self.get_repo(), self.selected
-        if self.busy or repo is None or sel is None:
+        if self.acting or repo is None or sel is None:
             return
-        url, _ = self._origin(repo)
+        url, _ = self._origin()
         if url is None:
             self._do_link(repo, sel)
             return
@@ -659,6 +739,6 @@ class GitHubPanel:
                      ft.FilledButton("Change origin", on_click=confirmed)]))
 
     def _do_link(self, repo: GitRepo, sel: RemoteRepo) -> None:
-        repo.set_remote("origin", sel.clone_url)       # plain URL: the token is never stored in git config
-        self._ok(f"origin now points to {sel.full_name}")
-        self.refresh_local()
+        # plain URL: the token is never stored in git config
+        self._act("Linking…", lambda: repo.set_remote("origin", sel.clone_url),
+                  lambda _: self._ok(f"origin now points to {sel.full_name}"))

@@ -96,3 +96,12 @@ class RepoStatus:
         parts = [(self.staged, "staged"), (self.unstaged, "modified"), (self.untracked, "untracked"),
                  (self.conflicts, "conflicted")]
         return " · ".join(f"{n} {label}" for n, label in parts if n)
+
+
+@dataclass(frozen=True, slots=True)
+class RepoSnapshot:
+    """Everything the GitHub tab needs to know about a working copy, read in one go (in a worker thread)."""
+    status: RepoStatus
+    remotes: dict
+    commit_reason: str | None      # None = "commit all" would work
+    push_reason: str | None        # git-side reason why a push to origin would not work, else None

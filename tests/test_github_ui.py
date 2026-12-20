@@ -173,6 +173,7 @@ def test_link_origin_then_push(repo, monkeypatch):
 def test_changing_an_existing_origin_asks_first(repo):
     app = make(repo); gh = app.github; r = GitRepo(repo)
     r.set_remote("origin", "https://github.com/someone/else.git")
+    gh.refresh_local()                                  # the tab re-reads git when it is shown
     gh.token_field.value = "good"; gh.connect(); gh.select_repo(REPOS[0])
     gh.link_origin()
     assert len(app.page.dialogs) == 1 and r.remotes()["origin"].endswith("someone/else.git")   # still unchanged

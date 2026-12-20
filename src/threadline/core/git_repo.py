@@ -13,7 +13,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from .models import Branch, Commit, DiffLine, FileDiff, Hunk, RepoStatus
+from .models import Branch, Commit, DiffLine, FileDiff, Hunk, RepoSnapshot, RepoStatus
 
 _SEP = "\x1f"
 _END = "\x1e"
@@ -247,6 +247,12 @@ class GitRepo:
             return "Nothing to commit — the working tree is clean"
         return self.identity_missing()
 
+    def snapshot(self, remote: str = "origin") -> RepoSnapshot:
+        """status + remotes + both "why not" answers, so a UI can paint its buttons from one read."""
+        st = self.status()
+        remotes = self.remotes()
+        return RepoSnapshot(st, remotes, self.why_cannot_commit(st), self.why_cannot_push(remote, st, remotes))
+
     def commit_all(self, message: str) -> str:
         """Stage everything (`git add -A`) and commit it. Returns the new short hash."""
         message = message.strip()
@@ -273,9 +279,10 @@ class GitRepo:
         verb = "set-url" if name in self.remotes() else "add"
         self._run("remote", verb, name, url)
 
-    def why_cannot_push(self, remote: str = "origin", status: RepoStatus | None = None) -> str | None:
+    def why_cannot_push(self, remote: str = "origin", status: RepoStatus | None = None,
+                        remotes: dict[str, str] | None = None) -> str | None:
         st = status or self.status()
-        if remote not in self.remotes():
+        if remote not in (remotes if remotes is not None else self.remotes()):
             return f"No remote named “{remote}” — link a GitHub repository first"
         if not st.has_commits:
             return "There are no commits yet — commit first"
