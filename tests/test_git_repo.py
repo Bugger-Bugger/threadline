@@ -74,3 +74,8 @@ def test_threadline_git_override(repo, monkeypatch):
     monkeypatch.setattr(gr, "_WINDOWS_GIT_PATHS", ())
     monkeypatch.setenv("THREADLINE_GIT", real)
     assert GitRepo(repo).commits()
+
+
+def test_picking_the_dot_git_folder_opens_the_project(repo):
+    r = GitRepo(repo / ".git")
+    assert r.root == repo.resolve() and r.commits()

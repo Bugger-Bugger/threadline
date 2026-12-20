@@ -53,13 +53,18 @@ def find_git() -> str:
 class GitRepo:
     def __init__(self, path: str | Path):
         self.path = Path(path).resolve()
+        if self.path.name == ".git":          # the user picked the hidden .git folder itself
+            self.path = self.path.parent
         if not self.path.is_dir():
             raise GitError(f"Folder does not exist: {self.path}")
         find_git()                            # a missing git must not look like "not a repository"
         try:
             top = self._run("rev-parse", "--show-toplevel").strip()
         except GitError as exc:
-            raise GitError(f"Not a git repository: {self.path}") from exc
+            raise GitError(
+                f"Not a git repository: {self.path}. Pick the project folder that contains a "
+                "hidden .git folder. A ZIP downloaded from GitHub has no history — use `git clone`."
+            ) from exc
         self.root = Path(top)
 
     @property
