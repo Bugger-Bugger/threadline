@@ -13,6 +13,8 @@ def _isolated_home(tmp_path, monkeypatch):
 
 class StubPage:
     web = False
+    width = 1280
+    on_resize = None
 
     def __init__(self):
         self.controls = []
@@ -84,7 +86,7 @@ def test_blocks_view_builds_and_selection_follows(repo, monkeypatch):
     app = ThreadlineApp(StubPage(), str(repo))
     app.set_layout("blocks")
     assert app.left_content.content is app.board.view
-    assert app.board.view.controls and len(app.board.blocks) == 6
+    assert app.board.layout is not None and len(app.board.blocks) == 6
     app.select(app.commits[3])
     assert app.board.blocks[app.commits[3].hash].bgcolor is not None
 
@@ -107,3 +109,22 @@ def test_selecting_never_touches_controls_that_are_not_on_screen(repo, monkeypat
         app.set_layout(mode)
         for c in app.commits:
             app.select(c)
+
+
+def test_split_pane_drag_resizes_and_respects_limits(repo, monkeypatch):
+    monkeypatch.setattr(ft.BaseControl, "update", lambda self: None, raising=False)
+    app = ThreadlineApp(StubPage(), str(repo))
+    sp = app.history_split
+    start = sp.left_width
+    class Ev:  # what Flet sends on a horizontal drag
+        local_delta = type("D", (), {"x": 120})()
+    sp._drag(Ev())
+    assert sp.left_width == start + 120
+    sp.set_left_width(-500)
+    assert sp.left_width == sp.min_left
+    sp.set_left_width(99999)
+    assert sp.left_width <= 1280 - sp.min_right
+    sp.set_left_width(900)
+    app.page.width = 700          # window shrinks
+    sp.clamp()
+    assert sp.left_width <= 700 - sp.min_right

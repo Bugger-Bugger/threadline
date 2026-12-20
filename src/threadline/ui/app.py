@@ -11,6 +11,7 @@ from ..core.recent import add_recent, load_recent
 from . import theme as t
 from .board_view import BoardView
 from .graph_view import graph_cell
+from .split_pane import SplitPane
 
 log = logging.getLogger("threadline")
 
@@ -86,22 +87,22 @@ class ThreadlineApp:
         self.mode_list = ft.TextButton("List", icon=ft.Icons.VIEW_LIST, on_click=lambda e: self.set_layout("list"))
         self.mode_blocks = ft.TextButton("Blocks", icon=ft.Icons.ACCOUNT_TREE, on_click=lambda e: self.set_layout("blocks"))
         self.left_content = ft.Container(self.list_view, expand=True)
-        self.left_pane = ft.Column(expand=5, spacing=0, controls=[
+        left_pane = ft.Column(expand=True, spacing=0, controls=[
             ft.Container(ft.Row(spacing=4, controls=[self.mode_list, self.mode_blocks]),
                          padding=ft.Padding.symmetric(horizontal=8), bgcolor=t.BG),
             self.left_content,
         ])
 
-        self.history_view = ft.Row(expand=True, spacing=0, controls=[
-            self.left_pane,
-            ft.VerticalDivider(width=1, color=t.BORDER),
-            ft.Container(self.details, expand=6, padding=14, bgcolor=t.PANEL),
-        ])
-        self.explorer_view = ft.Row(expand=True, spacing=0, controls=[
-            ft.Container(self.explorer_tree, expand=3, bgcolor=t.BG, padding=4),
-            ft.VerticalDivider(width=1, color=t.BORDER),
-            ft.Container(self.explorer_code, expand=7, bgcolor=t.PANEL, padding=8),
-        ])
+        # Both screens are two panes with a draggable divider: drag it to resize them.
+        self.history_split = SplitPane(
+            page, left_pane, ft.Container(self.details, padding=14), left_width=560,
+            min_left=260, min_right=320, left_bg=t.BG, right_bg=t.PANEL)
+        self.explorer_split = SplitPane(
+            page, ft.Container(self.explorer_tree, padding=4), ft.Container(self.explorer_code, padding=8),
+            left_width=300, min_left=160, min_right=300, left_bg=t.BG, right_bg=t.PANEL)
+        self.history_view = self.history_split.control
+        self.explorer_view = self.explorer_split.control
+        page.on_resize = lambda e: (self.history_split.clamp(), self.explorer_split.clamp())
         self.body = ft.Container(content=self.history_view, expand=True)
 
         self.main_layout = ft.Column(expand=True, spacing=0, controls=[
