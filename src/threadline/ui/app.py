@@ -1,0 +1,315 @@
+"""THREADLINE prototype UI (Flet). One window, two views: History and Explorer."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import flet as ft
+
+from ..core import Commit, FileDiff, GitError, GitRepo, layout_graph
+from . import theme as t
+from .graph_view import graph_cell
+
+MAX_DIFF_LINES = 400
+
+
+def _txt(value: str, **kw) -> ft.Text:
+    kw.setdefault("color", t.TEXT)
+    return ft.Text(value, **kw)
+
+
+def _ref_chip(ref: str) -> ft.Container:
+    is_head = ref.startswith("HEAD")
+    is_tag = ref.startswith("tag:")
+    color = t.ACCENT if is_head else ("#f2cc60" if is_tag else "#58a6ff")
+    label = ref.replace("HEAD -> ", "").replace("tag: ", "")
+    return ft.Container(
+        content=_txt(label, size=11, color=color, weight=ft.FontWeight.W_600),
+        padding=ft.Padding.symmetric(horizontal=6, vertical=1),
+        border=ft.Border.all(1, color), border_radius=8,
+    )
+
+
+class ThreadlineApp:
+    def __init__(self, page: ft.Page, repo_path: str):
+        self.page = page
+        self.repo: GitRepo | None = None
+        self.commits: list[Commit] = []
+        self.selected: Commit | None = None
+        self.row_boxes: dict[str, ft.Container] = {}
+        self.view = "history"
+        self.explorer_file: str | None = None
+
+        page.title = "THREADLINE"
+        page.theme_mode = ft.ThemeMode.DARK
+        page.bgcolor = t.BG
+        page.padding = 0
+
+        self.path_field = ft.TextField(
+            value=repo_path, hint_text="Path to a git repository", expand=True, dense=True,
+            text_size=13, border_color=t.BORDER, color=t.TEXT, on_submit=lambda e: self.open_repo())
+        self.status = _txt("", size=12, color=t.MUTED)
+        self.tab_history = self._tab_button("History", "history")
+        self.tab_explorer = self._tab_button("Explorer", "explorer")
+
+        self.list_view = ft.ListView(expand=True, spacing=0)
+        self.details = ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=8)
+        self.explorer_tree = ft.ListView(expand=True, spacing=0)
+        self.explorer_code = ft.ListView(expand=True, spacing=0)
+
+        self.history_view = ft.Row(expand=True, spacing=0, controls=[
+            ft.Container(self.list_view, expand=5, bgcolor=t.BG),
+            ft.VerticalDivider(width=1, color=t.BORDER),
+            ft.Container(self.details, expand=6, padding=14, bgcolor=t.PANEL),
+        ])
+        self.explorer_view = ft.Row(expand=True, spacing=0, controls=[
+            ft.Container(self.explorer_tree, expand=3, bgcolor=t.BG, padding=4),
+            ft.VerticalDivider(width=1, color=t.BORDER),
+            ft.Container(self.explorer_code, expand=7, bgcolor=t.PANEL, padding=8),
+        ])
+        self.body = ft.Container(content=self.history_view, expand=True)
+
+        page.add(ft.Column(expand=True, spacing=0, controls=[
+            self._header(), ft.Divider(height=1, color=t.BORDER), self.body,
+            ft.Divider(height=1, color=t.BORDER),
+            ft.Container(self.status, padding=ft.Padding.symmetric(horizontal=14, vertical=6)),
+        ]))
+        self.open_repo()
+
+    # ----------------------------------------------------------------- chrome
+    def _header(self) -> ft.Control:
+        logo = ft.Row(spacing=8, controls=[
+            ft.Icon(ft.Icons.ACCOUNT_TREE, color=t.ACCENT, size=22),
+            _txt("THREADLINE", size=16, weight=ft.FontWeight.W_800),
+        ])
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=14, vertical=10), bgcolor=t.PANEL,
+            content=ft.Row(spacing=12, controls=[
+                logo, self.path_field,
+                ft.FilledButton("Open", icon=ft.Icons.FOLDER_OPEN, on_click=lambda e: self.open_repo(),
+                                bgcolor=t.ACCENT, color="#04140c"),
+                self.tab_history, self.tab_explorer,
+            ]))
+
+    def _tab_button(self, label: str, key: str) -> ft.TextButton:
+        return ft.TextButton(label, on_click=lambda e: self.switch(key))
+
+    def _paint_tabs(self):
+        for btn, key in ((self.tab_history, "history"), (self.tab_explorer, "explorer")):
+            btn.style = ft.ButtonStyle(color=t.ACCENT if self.view == key else t.MUTED)
+
+    def switch(self, key: str):
+        self.view = key
+        self.body.content = self.history_view if key == "history" else self.explorer_view
+        self._paint_tabs()
+        if key == "explorer":
+            self.render_explorer()
+        self.page.update()
+
+    def say(self, message: str):
+        self.status.value = message
+        self.page.update()
+
+    # ------------------------------------------------------------ open a repo
+    def open_repo(self):
+        path = Path(self.path_field.value.strip() or ".").expanduser()
+        try:
+            self.repo = GitRepo(path)
+        except GitError as exc:
+            self.say(f"⚠ {exc}")
+            return
+        self.commits = self.repo.commits(limit=300)
+        self.selected = None
+        self._paint_tabs()
+        self.render_list()
+        self.details.controls = [_txt("Select a commit to see its changes", color=t.MUTED)]
+        branches = [b for b in self.repo.branches() if not b.is_remote]
+        self.say(f"{self.repo.name} · {len(self.commits)} commits · {len(branches)} branches")
+        self.page.update()
+        if self.commits:
+            self.select(self.commits[0])
+
+    # ------------------------------------------------------------ history list
+    def render_list(self):
+        rows, lanes = layout_graph(self.commits)
+        self.row_boxes.clear()
+        items = []
+        for row in rows:
+            c = row.commit
+            info = ft.Row(spacing=6, expand=True, controls=[
+                *[_ref_chip(r) for r in c.refs[:3]],
+                _txt(c.subject, size=13, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                _txt(c.short, size=11, color=t.MUTED, font_family=t.MONO),
+                _txt(c.date.strftime("%d %b"), size=11, color=t.MUTED),
+            ])
+            box = ft.Container(
+                height=t.ROW_HEIGHT, padding=ft.Padding.only(left=8, right=10),
+                on_click=lambda e, c=c: self.select(c),
+                content=ft.Row(spacing=6, controls=[graph_cell(row, lanes), info]),
+            )
+            self.row_boxes[c.hash] = box
+            items.append(box)
+        self.list_view.controls = items
+
+    def select(self, commit: Commit):
+        prev = self.selected
+        self.selected = commit
+        if prev and prev.hash in self.row_boxes:
+            self.row_boxes[prev.hash].bgcolor = None
+            self.row_boxes[prev.hash].update()
+        self.row_boxes[commit.hash].bgcolor = t.SELECT_BG
+        self.row_boxes[commit.hash].update()
+        self.render_details(commit)
+        if self.view == "explorer":
+            self.render_explorer()
+
+    # ---------------------------------------------------------- commit details
+    def render_details(self, c: Commit):
+        assert self.repo
+        try:
+            files = self.repo.diff(c.hash)
+        except GitError as exc:
+            self.details.controls = [_txt(f"⚠ {exc}")]
+            self.details.update()
+            return
+        adds = sum(f.additions for f in files)
+        dels = sum(f.deletions for f in files)
+        parents = ", ".join(p[:7] for p in c.parents) or "—"
+        ctrls: list[ft.Control] = [
+            _txt(c.subject, size=18, weight=ft.FontWeight.W_700, selectable=True),
+            ft.Row(wrap=True, spacing=14, controls=[
+                _txt(f"{c.author}", size=12, color=t.MUTED),
+                _txt(c.date.strftime("%Y-%m-%d %H:%M"), size=12, color=t.MUTED),
+                _txt(c.short, size=12, color=t.ACCENT, font_family=t.MONO),
+                _txt(f"parents: {parents}", size=12, color=t.MUTED, font_family=t.MONO),
+                *([_txt("merge", size=12, color="#d2a8ff")] if c.is_merge else []),
+            ]),
+            ft.Row(spacing=10, controls=[
+                _txt(f"{len(files)} files", size=12, color=t.MUTED),
+                _txt(f"+{adds}", size=12, color=t.ADD_FG, weight=ft.FontWeight.W_700),
+                _txt(f"−{dels}", size=12, color=t.DEL_FG, weight=ft.FontWeight.W_700),
+            ]),
+            ft.Divider(height=1, color=t.BORDER),
+        ]
+        for f in files:
+            ctrls.append(self._file_block(c, f))
+        self.details.controls = ctrls
+        self.details.update()
+
+    def _file_block(self, c: Commit, f: FileDiff) -> ft.Control:
+        color = {"A": t.ADD_FG, "D": t.DEL_FG}.get(f.status, "#f2cc60")
+        title = ft.Row(spacing=8, controls=[
+            ft.Container(_txt(f.status, size=11, color="#04140c", weight=ft.FontWeight.W_800),
+                         bgcolor=color, border_radius=4, padding=ft.Padding.symmetric(horizontal=5)),
+            _txt(f.path, size=13, font_family=t.MONO, expand=True),
+            _txt(f"+{f.additions}", size=12, color=t.ADD_FG),
+            _txt(f"−{f.deletions}", size=12, color=t.DEL_FG),
+            ft.IconButton(ft.Icons.HISTORY, icon_size=18, icon_color=t.MUTED, tooltip="File history",
+                          on_click=lambda e, p=f.path: self.show_file_history(p)),
+        ])
+        lines: list[ft.Control] = []
+        if f.binary:
+            lines.append(_txt("Binary file", size=12, color=t.MUTED))
+        shown = 0
+        for h in f.hunks:
+            lines.append(_txt(h.header, size=11, color="#58a6ff", font_family=t.MONO))
+            for l in h.lines:
+                if shown >= MAX_DIFF_LINES:
+                    break
+                shown += 1
+                lines.append(self._diff_line(l))
+        if shown >= MAX_DIFF_LINES:
+            lines.append(_txt(f"… truncated at {MAX_DIFF_LINES} lines", size=11, color=t.MUTED))
+        return ft.Container(
+            bgcolor=t.BG, border=ft.Border.all(1, t.BORDER), border_radius=8, padding=8,
+            content=ft.Column(spacing=0, controls=[title, *lines]),
+        )
+
+    @staticmethod
+    def _diff_line(l) -> ft.Control:
+        bg = {"add": t.ADD_BG, "del": t.DEL_BG}.get(l.kind)
+        fg = {"add": t.ADD_FG, "del": t.DEL_FG}.get(l.kind, t.TEXT)
+        sign = {"add": "+", "del": "−"}.get(l.kind, " ")
+        return ft.Container(bgcolor=bg, padding=ft.Padding.symmetric(horizontal=4), content=ft.Row(
+            spacing=6, controls=[
+                _txt(str(l.old_no or ""), size=11, color=t.MUTED, font_family=t.MONO, width=34,
+                     text_align=ft.TextAlign.RIGHT),
+                _txt(str(l.new_no or ""), size=11, color=t.MUTED, font_family=t.MONO, width=34,
+                     text_align=ft.TextAlign.RIGHT),
+                _txt(f"{sign} {l.text}", size=12, color=fg, font_family=t.MONO, selectable=True),
+            ]))
+
+    # ------------------------------------------------------------ file history
+    def show_file_history(self, path: str):
+        assert self.repo
+        hist = self.repo.file_history(path)
+        items: list[ft.Control] = [
+            ft.Row(controls=[
+                ft.Icon(ft.Icons.HISTORY, color=t.ACCENT, size=18),
+                _txt(f"History of {path}", size=15, weight=ft.FontWeight.W_700, font_family=t.MONO),
+                ft.TextButton("← back to commit", on_click=lambda e: self.select(self.selected) if self.selected else None),
+            ]),
+            _txt(f"{len(hist)} commits touched this file", size=12, color=t.MUTED),
+        ]
+        for c in hist:
+            items.append(ft.Container(
+                padding=8, border_radius=6, bgcolor=t.BG, ink=True,
+                on_click=lambda e, c=c: self._jump(c),
+                content=ft.Row(spacing=10, controls=[
+                    _txt(c.short, size=12, color=t.ACCENT, font_family=t.MONO),
+                    _txt(c.subject, size=13, expand=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
+                    _txt(c.date.strftime("%Y-%m-%d"), size=11, color=t.MUTED),
+                ])))
+        self.details.controls = items
+        self.details.update()
+
+    def _jump(self, c: Commit):
+        if c.hash in self.row_boxes:
+            self.select(c)
+        else:
+            self.say("That commit is outside the loaded range")
+
+    # ---------------------------------------------------------------- explorer
+    def render_explorer(self):
+        if not (self.repo and self.selected):
+            return
+        c = self.selected
+        paths = self.repo.tree(c.hash)
+        self.explorer_tree.controls = [
+            ft.Container(
+                padding=ft.Padding.symmetric(horizontal=8, vertical=4), border_radius=4, ink=True,
+                bgcolor=t.SELECT_BG if p == self.explorer_file else None,
+                on_click=lambda e, p=p: self.open_explorer_file(p),
+                content=ft.Row(spacing=6, controls=[
+                    ft.Icon(ft.Icons.DESCRIPTION_OUTLINED, size=14, color=t.MUTED),
+                    _txt(p, size=12, font_family=t.MONO, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                ]))
+            for p in paths
+        ]
+        if self.explorer_file in paths:
+            self.open_explorer_file(self.explorer_file, rebuild_tree=False)
+        else:
+            self.explorer_file = None
+            self.explorer_code.controls = [_txt(f"Project at {c.short} — {len(paths)} files. Pick a file.", color=t.MUTED)]
+        self.page.update()
+
+    def open_explorer_file(self, path: str, rebuild_tree: bool = True):
+        assert self.repo and self.selected
+        self.explorer_file = path
+        text = self.repo.read_file(self.selected.hash, path)
+        if text is None:
+            self.explorer_code.controls = [_txt("Binary file", color=t.MUTED)]
+        else:
+            self.explorer_code.controls = [
+                ft.Row(spacing=8, controls=[
+                    _txt(str(i), size=11, color=t.MUTED, font_family=t.MONO, width=36, text_align=ft.TextAlign.RIGHT),
+                    _txt(line, size=12, font_family=t.MONO, selectable=True),
+                ]) for i, line in enumerate(text.splitlines()[:1500], 1)
+            ]
+        if rebuild_tree:
+            self.render_explorer()
+        else:
+            self.page.update()
+
+
+def build(page: ft.Page, repo_path: str):
+    ThreadlineApp(page, repo_path)
