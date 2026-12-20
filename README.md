@@ -14,6 +14,7 @@ a commit explorer, per-file history and line-by-line diffs. It reads Git history
 |---|---|---|
 | 🌿 | **Git History** – commits across all branches | ✅ prototype |
 | 🌳 | **Branch Tree** – lanes, branch points, merges drawn as rings | ✅ prototype |
+| 🧱 | **Blocks view** – one block per day, colored curves down to commit blocks, “Tree N” under each | ✅ prototype |
 | 🗂 | **Commit Explorer** – browse the whole project as it was at any commit | ✅ prototype |
 | 📜 | **File History** – every commit that touched a file (follows renames) | ✅ prototype |
 | ± | **Line Diff** – added / removed lines with old and new line numbers | ✅ prototype |
@@ -49,10 +50,12 @@ src/threadline/
     models.py      # dataclasses: Commit, Branch, FileDiff, Hunk, DiffLine
     recent.py      # recently opened repositories
     git_repo.py    # reads history through the git CLI, parses diffs
+    groups.py      # commits grouped by day (Blocks view)
     graph.py       # Branch Tree layout: lane per commit + lines to draw
   ui/              # Flet interface
     theme.py       # colors and sizes
     graph_view.py  # draws one graph cell on a Canvas
+    board_view.py  # Blocks view
     app.py         # History and Explorer views
   __main__.py      # CLI entry point
 tests/             # pytest; builds throw-away repos with real merges

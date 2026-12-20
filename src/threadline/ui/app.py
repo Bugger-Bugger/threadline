@@ -6,9 +6,10 @@ from pathlib import Path
 
 import flet as ft
 
-from ..core import Commit, FileDiff, GitError, GitRepo, find_git, layout_graph
+from ..core import Commit, FileDiff, GitError, GitRepo, find_git, group_by_day, layout_graph
 from ..core.recent import add_recent, load_recent
 from . import theme as t
+from .board_view import BoardView
 from .graph_view import graph_cell
 
 log = logging.getLogger("threadline")
@@ -72,8 +73,19 @@ class ThreadlineApp:
         self.explorer_tree = ft.ListView(expand=True, spacing=0)
         self.explorer_code = ft.ListView(expand=True, spacing=0)
 
+        self.board = BoardView(on_select=self.select)
+        self.layout_mode = "list"
+        self.mode_list = ft.TextButton("List", icon=ft.Icons.VIEW_LIST, on_click=lambda e: self.set_layout("list"))
+        self.mode_blocks = ft.TextButton("Blocks", icon=ft.Icons.ACCOUNT_TREE, on_click=lambda e: self.set_layout("blocks"))
+        self.left_content = ft.Container(self.list_view, expand=True)
+        self.left_pane = ft.Column(expand=5, spacing=0, controls=[
+            ft.Container(ft.Row(spacing=4, controls=[self.mode_list, self.mode_blocks]),
+                         padding=ft.Padding.symmetric(horizontal=8), bgcolor=t.BG),
+            self.left_content,
+        ])
+
         self.history_view = ft.Row(expand=True, spacing=0, controls=[
-            ft.Container(self.list_view, expand=5, bgcolor=t.BG),
+            self.left_pane,
             ft.VerticalDivider(width=1, color=t.BORDER),
             ft.Container(self.details, expand=6, padding=14, bgcolor=t.PANEL),
         ])
@@ -118,6 +130,17 @@ class ThreadlineApp:
     def _paint_tabs(self):
         for btn, key in ((self.tab_history, "history"), (self.tab_explorer, "explorer")):
             btn.style = ft.ButtonStyle(color=t.ACCENT if self.view == key else t.MUTED)
+
+    def _paint_modes(self):
+        for btn, key in ((self.mode_list, "list"), (self.mode_blocks, "blocks")):
+            btn.style = ft.ButtonStyle(color=t.ACCENT if self.layout_mode == key else t.MUTED)
+
+    def set_layout(self, mode: str):
+        """Left pane of the History view: classic commit list or the Blocks board."""
+        self.layout_mode = mode
+        self.left_content.content = self.list_view if mode == "list" else self.board.view
+        self._paint_modes()
+        self.page.update()
 
     def switch(self, key: str):
         self.view = key
@@ -208,6 +231,8 @@ class ThreadlineApp:
     def render_list(self):
         rows, lanes = layout_graph(self.commits)
         self.row_boxes.clear()
+        self.board.render(group_by_day(self.commits), rows, self.repo.stats(300) if self.repo else {})
+        self._paint_modes()
         items = []
         for row in rows:
             c = row.commit
@@ -234,6 +259,7 @@ class ThreadlineApp:
             self.row_boxes[prev.hash].update()
         self.row_boxes[commit.hash].bgcolor = t.SELECT_BG
         self.row_boxes[commit.hash].update()
+        self.board.mark(commit.hash)
         try:
             self.render_details(commit)
             if self.view == "explorer":

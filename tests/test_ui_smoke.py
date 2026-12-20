@@ -77,3 +77,13 @@ def test_huge_commit_stays_light(tmp_path, monkeypatch):
 
     total = sum(count(c) for c in app.details.controls)
     assert total < 1500, total
+
+
+def test_blocks_view_builds_and_selection_follows(repo, monkeypatch):
+    monkeypatch.setattr(ft.BaseControl, "update", lambda self: None, raising=False)
+    app = ThreadlineApp(StubPage(), str(repo))
+    app.set_layout("blocks")
+    assert app.left_content.content is app.board.view
+    assert app.board.view.controls and len(app.board.blocks) == 6
+    app.select(app.commits[3])
+    assert app.board.blocks[app.commits[3].hash].bgcolor is not None

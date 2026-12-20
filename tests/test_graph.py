@@ -21,3 +21,15 @@ def test_linear_history_single_lane(tmp_path):
         git(tmp_path, "add", "."); git(tmp_path, "commit", "-m", f"c{i}")
     rows, lanes = layout_graph(GitRepo(tmp_path).commits())
     assert lanes == 1 and all(r.lane == 0 for r in rows)
+
+
+def test_group_by_day_and_stats(repo):
+    from threadline.core import group_by_day
+    r = GitRepo(repo)
+    commits = r.commits()
+    groups = group_by_day(commits)
+    assert sum(len(g.commits) for g in groups) == len(commits)
+    assert groups[0].description
+    stats = r.stats()
+    files, ins, dels = stats[next(c.hash for c in commits if c.subject == "add world")]
+    assert (files, ins, dels) == (1, 1, 0)

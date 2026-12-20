@@ -138,6 +138,22 @@ class GitRepo:
             result.append(Branch(short, sha, head == "*", ref.startswith("refs/remotes")))
         return result
 
+    def stats(self, limit: int = 300) -> dict[str, tuple[int, int, int]]:
+        """hash -> (files changed, insertions, deletions) in a single git call."""
+        out = self._run("log", "--all", f"--max-count={limit}", "--shortstat", f"--format={_END}%H",
+                        check=False)
+        result: dict[str, tuple[int, int, int]] = {}
+        for record in out.split(_END):
+            lines = [l for l in record.strip().splitlines() if l.strip()]
+            if not lines:
+                continue
+            nums = {"file": 0, "insertion": 0, "deletion": 0}
+            for key in nums:
+                m = re.search(rf"(\d+) {key}", " ".join(lines[1:]))
+                nums[key] = int(m.group(1)) if m else 0
+            result[lines[0].strip()] = (nums["file"], nums["insertion"], nums["deletion"])
+        return result
+
     # -------------------------------------------------------------- Line Diff
     def diff(self, rev: str) -> list[FileDiff]:
         """Diff of a commit against its first parent (root commits: against empty)."""
