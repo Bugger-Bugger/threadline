@@ -1,0 +1,75 @@
+# 🧵 THREADLINE
+
+**Explore the history of your project — not just the files.**
+
+THREADLINE turns a Git repository into something you can *read*: a colored branch tree,
+a commit explorer, per-file history and line-by-line diffs. It reads Git history directly
+(no filesystem watching), so what you see is exactly what happened.
+
+> Status: **v0.1 prototype** — read-only, desktop + web via [Flet](https://flet.dev). Mobile is on the roadmap.
+
+## Features
+
+| | Feature | State |
+|---|---|---|
+| 🌿 | **Git History** – commits across all branches | ✅ prototype |
+| 🌳 | **Branch Tree** – lanes, branch points, merges drawn as rings | ✅ prototype |
+| 🗂 | **Commit Explorer** – browse the whole project as it was at any commit | ✅ prototype |
+| 📜 | **File History** – every commit that touched a file (follows renames) | ✅ prototype |
+| ± | **Line Diff** – added / removed lines with old and new line numbers | ✅ prototype |
+| 🐙 | **GitHub Integration** – publish, clone and create repos from the app | 🛠 planned |
+
+## Quick start
+
+```bash
+git clone <this repo> && cd threadline
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,web]"
+
+python -m threadline /path/to/any/git/repo          # desktop window
+python -m threadline /path/to/any/git/repo --web    # in the browser (handy from a phone)
+```
+
+Requirements: Python 3.10+ and `git` on your `PATH`.
+
+## Project layout
+
+```
+src/threadline/
+  core/            # no UI here — easy to test and reuse on every platform
+    models.py      # dataclasses: Commit, Branch, FileDiff, Hunk, DiffLine
+    git_repo.py    # reads history through the git CLI, parses diffs
+    graph.py       # Branch Tree layout: lane per commit + lines to draw
+  ui/              # Flet interface
+    theme.py       # colors and sizes
+    graph_view.py  # draws one graph cell on a Canvas
+    app.py         # History and Explorer views
+  __main__.py      # CLI entry point
+tests/             # pytest; builds throw-away repos with real merges
+docs/ROADMAP.md
+```
+
+Design rule: **`core` never imports Flet.** The same core will power the desktop, web and mobile builds
+(and a future CLI/TUI).
+
+## Development
+
+```bash
+pytest
+```
+
+## Contributing
+
+Early days and a small team — issues and PRs are welcome. See [docs/ROADMAP.md](docs/ROADMAP.md) for what to pick up.
+
+## License
+
+MIT
+
+---
+
+### По-русски
+
+THREADLINE — инструмент для исследования истории разработки: дерево веток, просмотр проекта на любом коммите,
+история отдельных файлов и построчные диффы. Читает историю Git напрямую, без слежения за файловой системой
+(поэтому никаких бесконечных событий `watchdog`). Запуск: `python -m threadline путь/к/репозиторию` (`--web` — в браузере).
