@@ -50,7 +50,10 @@ class BoardView:
             box = self.blocks.get(h) if h else None
             if box is not None:
                 box.bgcolor = t.SELECT_BG if h == new_hash else t.PANEL
-                box.update()
+                try:
+                    box.update()
+                except RuntimeError:      # board is not on screen (List mode); synced on switch
+                    pass
 
     # --------------------------------------------------------------- building
     def _group(self, g: DayGroup) -> ft.Control:
@@ -90,7 +93,10 @@ class BoardView:
     def _rebuild(self):
         self.blocks.clear()
         self.view.controls = [self._group(g) for g in self._groups]
-        self.view.update()
+        try:
+            self.view.update()
+        except RuntimeError:
+            pass
 
     @staticmethod
     def _curve(x1, y1, x2, y2, color) -> cv.Path:

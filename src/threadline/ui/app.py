@@ -18,6 +18,14 @@ MAX_DIFF_LINES = 300   # per expanded file
 MAX_FILES_SHOWN = 100  # per commit
 
 
+def _refresh(control: ft.Control) -> None:
+    """update() that is a no-op for controls not on the page (e.g. the hidden pane)."""
+    try:
+        control.update()
+    except RuntimeError:
+        pass
+
+
 def _txt(value: str, **kw) -> ft.Text:
     kw.setdefault("color", t.TEXT)
     return ft.Text(value, **kw)
@@ -254,11 +262,14 @@ class ThreadlineApp:
     def select(self, commit: Commit):
         prev = self.selected
         self.selected = commit
+        # Colors are set on both panes; only the visible one is pushed to the screen now,
+        # the hidden one is synced by the page.update() in set_layout().
         if prev and prev.hash in self.row_boxes:
             self.row_boxes[prev.hash].bgcolor = None
-            self.row_boxes[prev.hash].update()
-        self.row_boxes[commit.hash].bgcolor = t.SELECT_BG
-        self.row_boxes[commit.hash].update()
+            _refresh(self.row_boxes[prev.hash])
+        if commit.hash in self.row_boxes:
+            self.row_boxes[commit.hash].bgcolor = t.SELECT_BG
+            _refresh(self.row_boxes[commit.hash])
         self.board.mark(commit.hash)
         try:
             self.render_details(commit)
@@ -267,7 +278,7 @@ class ThreadlineApp:
         except Exception as exc:  # never let one bad commit kill the window
             log.exception("Failed to show commit %s", commit.hash)
             self.details.controls = [_txt(f"⚠ Could not display this commit: {exc}", color=t.DEL_FG)]
-            self.details.update()
+            _refresh(self.details)
 
     # ---------------------------------------------------------- commit details
     def render_details(self, c: Commit):
@@ -276,7 +287,7 @@ class ThreadlineApp:
             files = self.repo.diff(c.hash)
         except GitError as exc:
             self.details.controls = [_txt(f"⚠ {exc}")]
-            self.details.update()
+            _refresh(self.details)
             return
         adds = sum(f.additions for f in files)
         dels = sum(f.deletions for f in files)
@@ -303,7 +314,7 @@ class ThreadlineApp:
         if len(files) > MAX_FILES_SHOWN:
             ctrls.append(_txt(f"… and {len(files) - MAX_FILES_SHOWN} more files", size=12, color=t.MUTED))
         self.details.controls = ctrls
-        self.details.update()
+        _refresh(self.details)
 
     def _file_block(self, f: FileDiff, expanded: bool = False) -> ft.Control:
         """A file header; its diff lines are built only when the user opens it."""
@@ -316,7 +327,7 @@ class ThreadlineApp:
                 body.controls = self._diff_controls(f)
             body.visible = not body.visible
             chevron.name = ft.Icons.EXPAND_MORE if body.visible else ft.Icons.CHEVRON_RIGHT
-            block.update()
+            _refresh(block)
 
         title = ft.Row(spacing=8, controls=[
             chevron,
@@ -395,7 +406,7 @@ class ThreadlineApp:
                     _txt(c.date.strftime("%Y-%m-%d"), size=11, color=t.MUTED),
                 ])))
         self.details.controls = items
-        self.details.update()
+        _refresh(self.details)
 
     def _jump(self, c: Commit):
         if c.hash in self.row_boxes:

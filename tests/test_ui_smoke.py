@@ -87,3 +87,23 @@ def test_blocks_view_builds_and_selection_follows(repo, monkeypatch):
     assert app.board.view.controls and len(app.board.blocks) == 6
     app.select(app.commits[3])
     assert app.board.blocks[app.commits[3].hash].bgcolor is not None
+
+
+def test_selecting_never_touches_controls_that_are_not_on_screen(repo, monkeypatch):
+    """Real Flet raises RuntimeError when update() is called on a control that is not on the page."""
+    holder = {}
+
+    def strict_update(self):
+        app = holder.get("app")
+        if app is None:          # still constructing
+            return
+        hidden = (app.board.blocks.values() if app.layout_mode == "list" else app.row_boxes.values())
+        if any(self is c for c in hidden):
+            raise RuntimeError("Control must be added to the page first")
+
+    monkeypatch.setattr(ft.BaseControl, "update", strict_update, raising=False)
+    app = holder["app"] = ThreadlineApp(StubPage(), str(repo))
+    for mode in ("list", "blocks", "list"):
+        app.set_layout(mode)
+        for c in app.commits:
+            app.select(c)
