@@ -14,12 +14,14 @@ a commit explorer, per-file history and line-by-line diffs. It reads Git history
 |---|---|---|
 | 🌿 | **Git History** – commits across all branches | ✅ prototype |
 | 🌳 | **Branch Tree** – lanes, branch points, merges drawn as rings | ✅ prototype |
-| 🧱 | **Blocks view** – the whole project as one big tree: a card per day branching into that day's commits; zoom with the wheel, drag to move | ✅ prototype |
+| 🧱 | **Timeline** – the project by day: a card per day branching into that day's commits; zoom with the wheel, drag to move | ✅ prototype |
+| 🕸 | **Tree** – the history as one connected tree that starts at the oldest commit: main line on the left, branches fork to the right, merges dashed. *Simplified* folds long plain stretches into one box (click to open) | ✅ prototype |
 | ↔ | **Resizable panes** – drag the divider between panes | ✅ prototype |
 | 🗂 | **Commit Explorer** – browse the whole project as it was at any commit | ✅ prototype |
 | 📜 | **File History** – every commit that touched a file (follows renames) | ✅ prototype |
 | ± | **Line Diff** – added / removed lines with old and new line numbers | ✅ prototype |
-| 🐙 | **GitHub Integration** – publish, clone and create repos from the app | 🛠 planned |
+| 🐙 | **GitHub** – link your account with a token, browse your repositories and their file tree (any branch, file preview), **Commit all** (checked against `git status` first) and **Push** to the linked repository | ✅ prototype |
+| ⬇ | GitHub: clone a repository, create a new one and publish the current project | 🛠 planned |
 
 ## Quick start
 
@@ -42,6 +44,25 @@ python -m threadline --web    # then open http://localhost:8550 and paste a fold
 
 Requirements: Python 3.10+ and `git` on your `PATH`.
 
+## GitHub
+
+Open the **GitHub** tab and paste a personal access token (the *Create a token ↗* button opens the right page
+with the `repo` scope selected; a fine-grained token needs *Contents: read & write*).
+The token is kept in `~/.threadline/github.json` (readable by your user only) and *Disconnect* deletes it.
+
+- **Public projects** – no account needed: type `owner/name`, paste a github.com link, or a user name (lists their public
+  repositories) into the field above the list. Opened projects stay at the top of the list. Anonymous GitHub access is
+  limited to 60 requests per hour; connect a token for more.
+- **Repositories** – everything your account can see, with a filter. Click one to browse its files on any branch;
+  click a file to preview it.
+- **Commit all** – runs `git add -A` + `git commit`. The button is enabled only when `git status` says it can work
+  (there are changes, no unresolved conflicts, no merge/rebase in progress, HEAD is on a branch, git knows who you are).
+  The message field is optional — empty means “Update N files”.
+- **Push to GitHub** – pushes the current branch to `origin` and sets it as upstream. Enabled when origin is a GitHub
+  repository you can write to and there is something to push. *Link as origin → owner/repo* points the project at
+  the repository selected on the left (asks before replacing an existing origin).
+- The token is passed to git through the environment and only for github.com — it is never written into the remote URL.
+
 ## Project layout
 
 ```
@@ -50,16 +71,22 @@ src/threadline/
   core/            # no UI here — easy to test and reuse on every platform
     models.py      # dataclasses: Commit, Branch, FileDiff, Hunk, DiffLine
     recent.py      # recently opened repositories
-    git_repo.py    # reads history through the git CLI, parses diffs
-    groups.py      # commits grouped by day (Blocks view)
-    tree_layout.py # geometry of the project tree (trunk, day cards, commit blocks)
+    git_repo.py    # reads history through the git CLI, parses diffs; status, commit-all and push
+    groups.py      # commits grouped by day (Timeline view)
+    tree_layout.py # geometry of the Timeline (trunk, day cards, commit blocks)
     graph.py       # Branch Tree layout: lane per commit + lines to draw
+    commit_tree.py # Tree view layout: time rows, branch columns, edge routing, folding of plain stretches
+    github.py      # GitHub REST client (stdlib only), saved token, github.com URL parser
   ui/              # Flet interface
     theme.py       # colors and sizes
     graph_view.py  # draws one graph cell on a Canvas
-    board_view.py  # Blocks view (zoom + pan)
+    board_view.py  # Timeline view (zoom + pan)
+    tree_view.py   # Tree view (zoom + pan)
+    zoom_pane.py   # pan/zoom canvas + toolbar shared by graph-like views
     split_pane.py  # two panes with a draggable divider
     app.py         # History and Explorer views
+    github_view.py # GitHub tab: account, repositories, remote file tree, Commit all / Push
+    common.py      # small helpers shared by the views
   __main__.py      # CLI entry point
 tests/             # pytest; builds throw-away repos with real merges
 docs/ROADMAP.md

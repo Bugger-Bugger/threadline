@@ -3,6 +3,7 @@ import flet as ft
 import pytest
 
 from threadline.core import GitRepo
+from threadline.ui import theme as t
 from threadline.ui.app import ThreadlineApp
 
 
@@ -81,14 +82,30 @@ def test_huge_commit_stays_light(tmp_path, monkeypatch):
     assert total < 1500, total
 
 
-def test_blocks_view_builds_and_selection_follows(repo, monkeypatch):
+def test_timeline_view_builds_and_selection_follows(repo, monkeypatch):
     monkeypatch.setattr(ft.BaseControl, "update", lambda self: None, raising=False)
     app = ThreadlineApp(StubPage(), str(repo))
-    app.set_layout("blocks")
+    app.set_layout("timeline")
     assert app.left_content.content is app.board.view
     assert app.board.layout is not None and len(app.board.blocks) == 6
     app.select(app.commits[3])
     assert app.board.blocks[app.commits[3].hash].bgcolor is not None
+
+
+def test_tree_view_is_built_on_first_show_and_selection_follows(repo, monkeypatch):
+    monkeypatch.setattr(ft.BaseControl, "update", lambda self: None, raising=False)
+    app = ThreadlineApp(StubPage(), str(repo))
+    assert app.tree.layout is None                       # not built until the Tree is opened
+    app.select(app.commits[2])                           # selecting before it exists must not fail
+    app.set_layout("tree")
+    assert app.left_content.content is app.tree.view
+    assert len(app.tree.nodes) == 6 and len(app.tree.layout.edges) >= 5     # too short to fold anything
+    oldest = app.tree.layout.nodes[app.tree.layout.oldest]
+    assert all(oldest.rect.y <= n.rect.y for n in app.tree.layout.nodes.values())   # oldest on top
+    assert app.tree.nodes[app.commits[2].hash].bgcolor == t.SELECT_BG                # kept selection
+    app.select(app.commits[0])
+    assert app.tree.nodes[app.commits[0].hash].bgcolor == t.SELECT_BG
+    assert app.tree.nodes[app.commits[2].hash].bgcolor == t.PANEL
 
 
 def test_selecting_never_touches_controls_that_are_not_on_screen(repo, monkeypatch):
@@ -99,13 +116,16 @@ def test_selecting_never_touches_controls_that_are_not_on_screen(repo, monkeypat
         app = holder.get("app")
         if app is None:          # still constructing
             return
-        hidden = (app.board.blocks.values() if app.layout_mode == "list" else app.row_boxes.values())
+        shown = {"list": app.row_boxes, "timeline": app.board.blocks, "tree": app.tree.nodes}[app.layout_mode]
+        hidden = [c for name, d in (("list", app.row_boxes), ("timeline", app.board.blocks),
+                                    ("tree", app.tree.nodes))
+                  if d is not shown for c in d.values()]
         if any(self is c for c in hidden):
             raise RuntimeError("Control must be added to the page first")
 
     monkeypatch.setattr(ft.BaseControl, "update", strict_update, raising=False)
     app = holder["app"] = ThreadlineApp(StubPage(), str(repo))
-    for mode in ("list", "blocks", "list"):
+    for mode in ("list", "timeline", "tree", "list", "tree", "timeline"):
         app.set_layout(mode)
         for c in app.commits:
             app.select(c)
@@ -128,3 +148,30 @@ def test_split_pane_drag_resizes_and_respects_limits(repo, monkeypatch):
     app.page.width = 700          # window shrinks
     sp.clamp()
     assert sp.left_width <= 700 - sp.min_right
+
+
+def test_tree_folds_long_stretches_and_a_click_opens_them(tmp_path, monkeypatch):
+    from conftest import git
+    monkeypatch.setattr(ft.BaseControl, "update", lambda self: None, raising=False)
+    git(tmp_path, "init", "-b", "main")
+    for i in range(12):
+        (tmp_path / "f.txt").write_text(str(i))
+        git(tmp_path, "add", "."); git(tmp_path, "commit", "-m", f"step {i}")
+    app = ThreadlineApp(StubPage(), str(tmp_path))
+    app.set_layout("tree")
+    folded = [n for n in app.tree.layout.nodes.values() if n.run]
+    assert len(app.tree.layout.nodes) == 3 and len(folded) == 1 and len(folded[0].run) == 10
+    # selecting a commit that is hidden inside the folded box lights that box up
+    hidden = folded[0].run[3]
+    app.select(next(c for c in app.commits if c.hash == hidden.hash))
+    assert app.tree.nodes[folded[0].commit.hash].bgcolor == t.SELECT_BG
+    # clicking the box opens it
+    app.tree.nodes[folded[0].commit.hash].on_click(None)
+    assert len(app.tree.layout.nodes) == 12
+    # the switch shows everything / folds again
+    class E: control = type("C", (), {"value": False})()
+    app.tree._toggle(E)
+    assert len(app.tree.layout.nodes) == 12 and not app.tree.simplify
+    E.control.value = True
+    app.tree.expanded.clear(); app.tree._toggle(E)
+    assert len(app.tree.layout.nodes) == 3

@@ -5,6 +5,7 @@ THREADLINE deliberately reads Git history instead of watching the filesystem
 """
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from .models import Branch, Commit, DiffLine, FileDiff, Hunk
+from .models import Branch, Commit, DiffLine, FileDiff, Hunk, RepoStatus
 
 _SEP = "\x1f"
 _END = "\x1e"
@@ -72,15 +73,19 @@ class GitRepo:
         return self.root.name
 
     # ------------------------------------------------------------------ plumbing
-    def _run(self, *args: str, check: bool = True) -> str:
+    def _run(self, *args: str, check: bool = True, env: dict[str, str] | None = None,
+             timeout: float | None = None) -> str:
         try:
             proc = subprocess.run(
                 [find_git(), "-c", "core.quotepath=off", *args],
                 cwd=self.path, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
+                env={**os.environ, **env} if env else None, timeout=timeout,
             )
         except FileNotFoundError as exc:      # folder vanished, or git disappeared
             raise GitError(f"Cannot run git in {self.path}: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise GitError(f"git {args[0]} timed out after {int(exc.timeout)} s") from exc
         if check and proc.returncode != 0:
             raise GitError(proc.stderr.strip() or f"git {' '.join(args)} failed")
         return proc.stdout
@@ -181,6 +186,143 @@ class GitRepo:
     # ---------------------------------------------------------- File History
     def file_history(self, path: str, limit: int = 100) -> list[Commit]:
         return self.commits(limit=limit, path=path, follow=True)
+
+    # ------------------------------------------------- status, commit, push
+    def status(self) -> RepoStatus:
+        """What `git status` says, in numbers (one git call, nothing is changed)."""
+        out = self._run("status", "--porcelain=v2", "--branch", "--untracked-files=all")
+        branch: str | None = None
+        upstream: str | None = None
+        ahead = behind = staged = unstaged = untracked = conflicts = 0
+        has_commits = True
+        for line in out.splitlines():
+            if line.startswith("# branch.oid "):
+                has_commits = line.split(" ", 2)[2] != "(initial)"
+            elif line.startswith("# branch.head "):
+                head = line.split(" ", 2)[2]
+                branch = None if head == "(detached)" else head
+            elif line.startswith("# branch.upstream "):
+                upstream = line.split(" ", 2)[2]
+            elif line.startswith("# branch.ab "):
+                plus, minus = line.split(" ")[2:4]
+                ahead, behind = int(plus[1:]), int(minus[1:])
+            elif line.startswith(("1 ", "2 ")):
+                x, y = line[2], line[3]
+                staged += x != "."
+                unstaged += y != "."
+            elif line.startswith("u "):
+                conflicts += 1
+            elif line.startswith("? "):
+                untracked += 1
+        return RepoStatus(branch, upstream, ahead, behind, staged, unstaged, untracked,
+                          conflicts, has_commits, self._operation_in_progress())
+
+    def _operation_in_progress(self) -> str | None:
+        git_dir = Path(self._run("rev-parse", "--absolute-git-dir").strip())
+        for marker, name in (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
+                             ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
+            if (git_dir / marker).exists():
+                return name
+        return None
+
+    def identity_missing(self) -> str | None:
+        """Explains what is missing when git cannot tell who is committing, else None.
+
+        Asks git itself (`git var`), so config files and GIT_AUTHOR_* variables all count."""
+        if all(self._run("var", ident, check=False).strip() for ident in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")):
+            return None
+        return ("Git does not know who you are. Run: git config --global user.name \"Your Name\" "
+                "&& git config --global user.email you@example.com")
+
+    def why_cannot_commit(self, status: RepoStatus | None = None) -> str | None:
+        """None when "commit all" is possible, otherwise the reason in plain words."""
+        st = status or self.status()
+        if st.conflicts:
+            return f"{st.conflicts} file(s) have unresolved merge conflicts — resolve them first"
+        if st.operation:
+            return f"A {st.operation} is in progress — finish or abort it first"
+        if st.branch is None:
+            return "HEAD is detached — switch to a branch before committing"
+        if st.is_clean:
+            return "Nothing to commit — the working tree is clean"
+        return self.identity_missing()
+
+    def commit_all(self, message: str) -> str:
+        """Stage everything (`git add -A`) and commit it. Returns the new short hash."""
+        message = message.strip()
+        if not message:
+            raise GitError("Write a commit message first")
+        reason = self.why_cannot_commit()
+        if reason:
+            raise GitError(reason)
+        self._run("add", "-A")
+        self._run("commit", "-m", message)
+        return self._run("rev-parse", "--short", "HEAD").strip()
+
+    def remotes(self) -> dict[str, str]:
+        """Remote name -> fetch URL."""
+        result: dict[str, str] = {}
+        for line in self._run("remote", "-v", check=False).splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == "(fetch)":
+                result[parts[0]] = parts[1]
+        return result
+
+    def set_remote(self, name: str, url: str) -> None:
+        """Create the remote, or point an existing one at a new URL."""
+        verb = "set-url" if name in self.remotes() else "add"
+        self._run("remote", verb, name, url)
+
+    def why_cannot_push(self, remote: str = "origin", status: RepoStatus | None = None) -> str | None:
+        st = status or self.status()
+        if remote not in self.remotes():
+            return f"No remote named “{remote}” — link a GitHub repository first"
+        if not st.has_commits:
+            return "There are no commits yet — commit first"
+        if st.branch is None:
+            return "HEAD is detached — switch to a branch before pushing"
+        if st.operation:
+            return f"A {st.operation} is in progress — finish or abort it first"
+        if st.upstream and st.ahead == 0 and st.behind == 0:
+            return "Everything is already pushed"
+        if st.behind and not st.ahead:
+            return f"The remote is {st.behind} commit(s) ahead — pull first"
+        return None
+
+    def push(self, remote: str = "origin", token: str | None = None, timeout: float = 180) -> str:
+        """Push the current branch and set it as upstream. The token never lands in a URL or argv:
+        it is handed to git through the environment and only sent to github.com."""
+        st = self.status()
+        reason = self.why_cannot_push(remote, st)
+        if reason:
+            raise GitError(reason)
+        env = {"GIT_TERMINAL_PROMPT": "0"}          # never hang waiting for a password prompt
+        if token:
+            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                       GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}")
+        try:
+            self._run("push", "--set-upstream", remote, f"HEAD:refs/heads/{st.branch}",
+                      env=env, timeout=timeout)
+        except GitError as exc:
+            raise GitError(_explain_push_error(str(exc), token)) from exc
+        return f"Pushed {st.branch} to {remote}"
+
+
+def _explain_push_error(message: str, token: str | None) -> str:
+    text = message.replace(token, "***") if token else message
+    low = text.lower()
+    if "non-fast-forward" in low or "fetch first" in low:
+        return "GitHub rejected the push: the remote has commits you do not have — pull first."
+    if "protected branch" in low:
+        return "GitHub rejected the push: this branch is protected — push to another branch and open a pull request."
+    if "authentication failed" in low or "invalid username or password" in low or "403" in low:
+        return "GitHub refused the token. It needs write access to this repository (scope “repo”, or Contents: read & write)."
+    if "repository not found" in low or "not found" in low:
+        return "Repository not found — it does not exist, or the token cannot see it."
+    if "could not resolve host" in low or "unable to access" in low:
+        return "Cannot reach GitHub — check your internet connection."
+    return text.strip() or "git push failed"
 
 
 def parse_diff(text: str) -> list[FileDiff]:

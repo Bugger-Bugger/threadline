@@ -1,4 +1,4 @@
-"""Layout of the project tree for the Blocks view (pure geometry, no UI).
+"""Layout of the project tree for the Timeline view (pure geometry, no UI).
 
 Newest day is at the top. A vertical *trunk* runs down the left edge; every day is a card
 hanging off the trunk, and the commits made that day fan out below their card. Commits keep

@@ -64,3 +64,35 @@ class FileDiff:
     @property
     def deletions(self) -> int:
         return sum(1 for h in self.hunks for l in h.lines if l.kind == "del")
+
+
+@dataclass(frozen=True, slots=True)
+class RepoStatus:
+    """Result of `git status`: what a "commit everything" or a push would do right now."""
+    branch: str | None            # None while HEAD is detached
+    upstream: str | None = None
+    ahead: int = 0
+    behind: int = 0
+    staged: int = 0
+    unstaged: int = 0
+    untracked: int = 0
+    conflicts: int = 0
+    has_commits: bool = True
+    operation: str | None = None  # "merge", "rebase", ... while one is unfinished
+
+    @property
+    def changes(self) -> int:
+        """Files a "commit all" would take (untracked files included)."""
+        return self.staged + self.unstaged + self.untracked + self.conflicts
+
+    @property
+    def is_clean(self) -> bool:
+        return self.changes == 0
+
+    @property
+    def summary(self) -> str:
+        if self.is_clean:
+            return "Working tree clean"
+        parts = [(self.staged, "staged"), (self.unstaged, "modified"), (self.untracked, "untracked"),
+                 (self.conflicts, "conflicted")]
+        return " · ".join(f"{n} {label}" for n, label in parts if n)

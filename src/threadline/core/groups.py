@@ -1,4 +1,4 @@
-"""Groups commits by calendar day for the Blocks view."""
+"""Groups commits by calendar day for the Timeline view."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

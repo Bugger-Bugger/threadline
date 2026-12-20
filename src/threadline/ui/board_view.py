@@ -1,4 +1,4 @@
-"""Blocks view: the whole project as one big tree you can zoom and drag with the mouse.
+"""Timeline view: the whole project by day as one big tree you can zoom and drag with the mouse.
 
 Trunk on the left → one card per day (date, description, extra info) → colored curves down to
 the commits made that day. Dashed lines show real Git parents across days (merges included).

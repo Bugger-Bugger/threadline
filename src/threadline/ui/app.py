@@ -10,26 +10,17 @@ from ..core import Commit, FileDiff, GitError, GitRepo, find_git, group_by_day, 
 from ..core.recent import add_recent, load_recent
 from . import theme as t
 from .board_view import BoardView
+from .common import refresh as _refresh, txt as _txt
+from .github_view import GitHubPanel
 from .graph_view import graph_cell
 from .split_pane import SplitPane
+from .tree_view import TreeView
 
 log = logging.getLogger("threadline")
 
 MAX_DIFF_LINES = 300   # per expanded file
 MAX_FILES_SHOWN = 100  # per commit
-
-
-def _refresh(control: ft.Control) -> None:
-    """update() that is a no-op for controls not on the page (e.g. the hidden pane)."""
-    try:
-        control.update()
-    except RuntimeError:
-        pass
-
-
-def _txt(value: str, **kw) -> ft.Text:
-    kw.setdefault("color", t.TEXT)
-    return ft.Text(value, **kw)
+TREE_LIMIT = 2000      # the Tree reads far more history than the list, to start at the real first commit
 
 
 def _ref_chip(ref: str) -> ft.Container:
@@ -76,19 +67,23 @@ class ThreadlineApp:
         self.status = _txt("", size=12, color=t.MUTED)
         self.tab_history = self._tab_button("History", "history")
         self.tab_explorer = self._tab_button("Explorer", "explorer")
+        self.tab_github = self._tab_button("GitHub", "github", ft.Icons.CLOUD_OUTLINED)
 
         self.list_view = ft.ListView(expand=True, spacing=0)
         self.details = ft.ListView(expand=True, spacing=8)
         self.explorer_tree = ft.ListView(expand=True, spacing=0)
         self.explorer_code = ft.ListView(expand=True, spacing=0)
 
-        self.board = BoardView(on_select=self.select)
+        self.board = BoardView(on_select=self.select)      # the Timeline: one card per day
+        self.tree = TreeView(on_select=self.select)        # the Tree: connected graph, oldest commit first
+        self._tree_stale = True                            # the Tree is built when it is first shown
         self.layout_mode = "list"
         self.mode_list = ft.TextButton("List", icon=ft.Icons.VIEW_LIST, on_click=lambda e: self.set_layout("list"))
-        self.mode_blocks = ft.TextButton("Blocks", icon=ft.Icons.ACCOUNT_TREE, on_click=lambda e: self.set_layout("blocks"))
+        self.mode_timeline = ft.TextButton("Timeline", icon=ft.Icons.TIMELINE, on_click=lambda e: self.set_layout("timeline"))
+        self.mode_tree = ft.TextButton("Tree", icon=ft.Icons.ACCOUNT_TREE, on_click=lambda e: self.set_layout("tree"))
         self.left_content = ft.Container(self.list_view, expand=True)
         left_pane = ft.Column(expand=True, spacing=0, controls=[
-            ft.Container(ft.Row(spacing=4, controls=[self.mode_list, self.mode_blocks]),
+            ft.Container(ft.Row(spacing=4, controls=[self.mode_list, self.mode_timeline, self.mode_tree]),
                          padding=ft.Padding.symmetric(horizontal=8), bgcolor=t.BG),
             self.left_content,
         ])
@@ -102,7 +97,10 @@ class ThreadlineApp:
             left_width=300, min_left=160, min_right=300, left_bg=t.BG, right_bg=t.PANEL)
         self.history_view = self.history_split.control
         self.explorer_view = self.explorer_split.control
-        page.on_resize = lambda e: (self.history_split.clamp(), self.explorer_split.clamp())
+        self.github = GitHubPanel(page, lambda: self.repo, on_history_changed=self.refresh_history)
+        self.github_view = self.github.control
+        page.on_resize = lambda e: (self.history_split.clamp(), self.explorer_split.clamp(),
+                                    self.github.split.clamp())
         self.body = ft.Container(content=self.history_view, expand=True)
 
         self.main_layout = ft.Column(expand=True, spacing=0, controls=[
@@ -130,33 +128,40 @@ class ThreadlineApp:
                 *([ft.FilledButton("Browse…", icon=ft.Icons.FOLDER_OPEN, on_click=self.browse,
                                    bgcolor=t.ACCENT, color="#04140c")] if self.can_browse else []),
                 ft.OutlinedButton("Open", on_click=lambda e: self.open_repo()),
-                self.tab_history, self.tab_explorer,
+                self.tab_history, self.tab_explorer, self.tab_github,
             ]))
 
-    def _tab_button(self, label: str, key: str) -> ft.TextButton:
-        return ft.TextButton(label, on_click=lambda e: self.switch(key))
+    def _tab_button(self, label: str, key: str, icon=None) -> ft.TextButton:
+        return ft.TextButton(label, icon=icon, on_click=lambda e: self.switch(key))
 
     def _paint_tabs(self):
-        for btn, key in ((self.tab_history, "history"), (self.tab_explorer, "explorer")):
+        for btn, key in ((self.tab_history, "history"), (self.tab_explorer, "explorer"),
+                         (self.tab_github, "github")):
             btn.style = ft.ButtonStyle(color=t.ACCENT if self.view == key else t.MUTED)
 
     def _paint_modes(self):
-        for btn, key in ((self.mode_list, "list"), (self.mode_blocks, "blocks")):
+        for btn, key in ((self.mode_list, "list"), (self.mode_timeline, "timeline"), (self.mode_tree, "tree")):
             btn.style = ft.ButtonStyle(color=t.ACCENT if self.layout_mode == key else t.MUTED)
 
     def set_layout(self, mode: str):
-        """Left pane of the History view: classic commit list or the Blocks board."""
+        """Left pane of the History view: commit list, Timeline (days) or Tree (connected graph)."""
         self.layout_mode = mode
-        self.left_content.content = self.list_view if mode == "list" else self.board.view
+        if mode == "tree" and self._tree_stale:
+            self.render_tree()
+        self.left_content.content = {"list": self.list_view, "timeline": self.board.view,
+                                     "tree": self.tree.view}[mode]
         self._paint_modes()
         self.page.update()
 
     def switch(self, key: str):
         self.view = key
-        self.body.content = self.history_view if key == "history" else self.explorer_view
+        self.body.content = {"history": self.history_view, "explorer": self.explorer_view,
+                             "github": self.github_view}[key]
         self._paint_tabs()
         if key == "explorer":
             self.render_explorer()
+        elif key == "github":
+            self.github.on_show()
         self.page.update()
 
     def say(self, message: str):
@@ -235,12 +240,27 @@ class ThreadlineApp:
         self.page.update()
         if self.commits:
             self.select(self.commits[0])
+        self.github.on_repo_changed()
+
+    def refresh_history(self):
+        """Re-read the history after a commit or push made from the GitHub tab (keeps the current view)."""
+        if self.repo is None:
+            return
+        self.commits = self.repo.commits(limit=300)
+        self.render_list()
+        branches = [b for b in self.repo.branches() if not b.is_remote]
+        self.status.value = f"{self.repo.name} · {len(self.commits)} commits · {len(branches)} branches"
+        if self.commits:
+            self.select(self.commits[0])
 
     # ------------------------------------------------------------ history list
     def render_list(self):
         rows, lanes = layout_graph(self.commits)
         self.row_boxes.clear()
         self.board.render(group_by_day(self.commits), rows, self.repo.stats(300) if self.repo else {})
+        self._tree_stale = True
+        if self.layout_mode == "tree":          # reopening a repository while the Tree is on screen
+            self.render_tree()
         self._paint_modes()
         items = []
         for row in rows:
@@ -260,6 +280,14 @@ class ThreadlineApp:
             items.append(box)
         self.list_view.controls = items
 
+    def render_tree(self):
+        """(Re)build the Tree from the whole history (up to TREE_LIMIT); HEAD's line gets the left column."""
+        assert self.repo
+        history = self.repo.commits(limit=TREE_LIMIT)
+        head = next((c.hash for c in history if any(r.startswith("HEAD") for r in c.refs)), None)
+        self.tree.show(history, head=head, selected=self.selected.hash if self.selected else None)
+        self._tree_stale = False
+
     def select(self, commit: Commit):
         prev = self.selected
         self.selected = commit
@@ -272,6 +300,7 @@ class ThreadlineApp:
             self.row_boxes[commit.hash].bgcolor = t.SELECT_BG
             _refresh(self.row_boxes[commit.hash])
         self.board.mark(commit.hash)
+        self.tree.mark(commit.hash)
         try:
             self.render_details(commit)
             if self.view == "explorer":
