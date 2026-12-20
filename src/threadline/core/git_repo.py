@@ -5,7 +5,9 @@ THREADLINE deliberately reads Git history instead of watching the filesystem
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -22,9 +24,34 @@ class GitError(RuntimeError):
     """Raised when a git command fails or the path is not a repository."""
 
 
+_WINDOWS_GIT_PATHS = (
+    r"C:\Program Files\Git\cmd\git.exe",
+    r"C:\Program Files (x86)\Git\cmd\git.exe",
+    os.path.expandvars(r"%LOCALAPPDATA%\Programs\Git\cmd\git.exe"),
+)
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no flashing console on Windows
+
+
+def find_git() -> str:
+    """Path to the git executable, or GitError with install instructions."""
+    exe = shutil.which("git")
+    if exe:
+        return exe
+    for candidate in _WINDOWS_GIT_PATHS:
+        if os.path.isfile(candidate):
+            return candidate
+    raise GitError(
+        "Git was not found. Install it from https://git-scm.com/downloads "
+        "and restart THREADLINE (open a new terminal so PATH is refreshed)."
+    )
+
+
 class GitRepo:
     def __init__(self, path: str | Path):
         self.path = Path(path).resolve()
+        if not self.path.is_dir():
+            raise GitError(f"Folder does not exist: {self.path}")
+        find_git()                            # a missing git must not look like "not a repository"
         try:
             top = self._run("rev-parse", "--show-toplevel").strip()
         except GitError as exc:
@@ -37,11 +64,14 @@ class GitRepo:
 
     # ------------------------------------------------------------------ plumbing
     def _run(self, *args: str, check: bool = True) -> str:
-        proc = subprocess.run(
-            ["git", "-c", "core.quotepath=off", *args],
-            cwd=self.path, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-        )
+        try:
+            proc = subprocess.run(
+                [find_git(), "-c", "core.quotepath=off", *args],
+                cwd=self.path, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
+            )
+        except FileNotFoundError as exc:      # folder vanished, or git disappeared
+            raise GitError(f"Cannot run git in {self.path}: {exc}") from exc
         if check and proc.returncode != 0:
             raise GitError(proc.stderr.strip() or f"git {' '.join(args)} failed")
         return proc.stdout
@@ -114,7 +144,8 @@ class GitRepo:
 
     def read_file(self, rev: str, path: str, max_bytes: int = 200_000) -> str | None:
         """Text of a file at a commit, or None if it looks binary."""
-        proc = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=self.path, capture_output=True)
+        proc = subprocess.run([find_git(), "show", f"{rev}:{path}"], cwd=self.path,
+                              capture_output=True, creationflags=_NO_WINDOW)
         if proc.returncode != 0:
             raise GitError(proc.stderr.decode("utf-8", "replace").strip())
         data = proc.stdout[:max_bytes]

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import flet as ft
 
-from ..core import Commit, FileDiff, GitError, GitRepo, layout_graph
+from ..core import Commit, FileDiff, GitError, GitRepo, find_git, layout_graph
 from ..core.recent import add_recent, load_recent
 from . import theme as t
 from .graph_view import graph_cell
@@ -129,6 +129,10 @@ class ThreadlineApp:
 
     # ------------------------------------------------------------ welcome screen
     def show_welcome(self):
+        try:
+            find_git()
+        except GitError as exc:
+            self.welcome_error.value = f"⚠ {exc}"
         self.welcome_recent.controls = [
             ft.TextButton(p, icon=ft.Icons.FOLDER_OUTLINED, on_click=lambda e, p=p: self.open_repo(p))
             for p in load_recent()

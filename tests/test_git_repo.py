@@ -51,3 +51,16 @@ def test_commit_explorer(repo):
 def test_file_history(repo):
     hist = GitRepo(repo).file_history("app.py")
     assert [c.subject for c in hist] == ["add world", "initial commit"]
+
+
+def test_missing_git_gives_clear_error(repo, monkeypatch):
+    import threadline.core.git_repo as gr
+    monkeypatch.setattr(gr.shutil, "which", lambda name: None)
+    monkeypatch.setattr(gr, "_WINDOWS_GIT_PATHS", ())
+    with pytest.raises(GitError, match="Git was not found"):
+        GitRepo(repo)
+
+
+def test_missing_folder(tmp_path):
+    with pytest.raises(GitError, match="does not exist"):
+        GitRepo(tmp_path / "nope")
