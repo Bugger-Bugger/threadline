@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from conftest import git
 
-from threadline.core import GitError, GitRepo
+from threadline.core import ConflictError, GitError, GitRepo, PushRejected
 
 
 @pytest.fixture(autouse=True)
@@ -111,7 +111,7 @@ def test_rejected_push_says_pull_first(repo, tmp_path):
     other = tmp_path / "other"; git(tmp_path, "clone", str(bare), str(other))
     (other / "x.txt").write_text("x\n"); git(other, "add", "."); git(other, "commit", "-m", "elsewhere"); git(other, "push")
     (repo / "y.txt").write_text("y\n"); r.commit_all("local")
-    with pytest.raises(GitError, match="pull first"):
+    with pytest.raises(PushRejected, match="Fix the problem"):
         r.push()
 
 
@@ -159,7 +159,7 @@ def test_push_ignores_credential_helpers_and_keeps_existing_git_config_from_the_
     ("fatal: unable to access 'x': SSL certificate problem: unable to get local issuer certificate", "certificate"),
     ("fatal: unable to access 'x': Could not resolve host: github.com", "Cannot reach GitHub"),
     ("remote: error: GH013: Repository rule violations found\nremote: - Push cannot contain secrets", "secret"),
-    ("! [rejected] main -> main (fetch first)", "pull first"),
+    ("! [rejected] main -> main (fetch first)", "Fix the problem"),
 ])
 def test_push_errors_are_explained_and_keep_gits_own_words(git_said, expected):
     from threadline.core.git_repo import _explain_push_error

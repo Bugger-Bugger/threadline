@@ -69,6 +69,17 @@ The token is kept in `~/.threadline/github.json` (readable by your user only) an
 - **Branch on GitHub** – the field above the buttons chooses where *Push* sends the commits: type a name (e.g.
   `feature/login`; it is created if it does not exist) or leave it empty to use the current branch's name. The choice is
   remembered per project.
+- **Fix the problem** – appears when GitHub refused a push (“the remote has commits you do not have”), when GitHub is
+  ahead of your project, or when a merge/rebase is left unfinished. It checks GitHub first (`git fetch`), explains the
+  situation in plain words and lets you choose:
+  - *Merge* (recommended) – keeps both histories, adds a merge commit, then pushes;
+  - *Rebase* – puts your unpushed commits on top of GitHub's (straight history), then pushes;
+  - *Overwrite GitHub with my version* – asks for confirmation and uses `--force-with-lease`, so it refuses if GitHub
+    got newer commits meanwhile;
+  - *Update from GitHub* (when you are only behind), and *Finish* / *Abort* for a merge or rebase that stopped on
+    conflicting files (the dialog lists them; resolve the `<<<<<<<` markers in your editor, then press the button again).
+  A repository that was created on GitHub with a README has a history of its own — that case is detected too, and
+  merging combines the two. Merge and rebase need your tracked files committed first (press *Commit all*).
 - The token is passed to git through the environment and only for github.com — it is never written into the remote URL.
   For the push git is told to ignore credential helpers / askpass programs (Git Credential Manager, VS Code, ...) and to use
   HTTPS even when origin is an SSH address. If a push fails, the message says what to do and shows git's own words below it;

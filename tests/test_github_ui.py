@@ -158,7 +158,7 @@ def test_disconnect_forgets_everything(repo):
 def test_link_origin_then_push(repo, monkeypatch):
     app = make(repo); gh = app.github; r = GitRepo(repo)
     gh.token_field.value = "good"; gh.connect(); gh.select_repo(REPOS[0])
-    assert gh.link_btn.visible and "Link as origin → ada/proj" in gh.link_btn.text
+    assert gh.link_btn.visible and "Link as origin → ada/proj" in gh.link_btn.content
     assert gh.push_btn.disabled
     gh.link_origin()                                                    # no origin yet: no confirmation
     assert r.remotes()["origin"] == "https://github.com/ada/proj.git" and not gh.link_btn.visible

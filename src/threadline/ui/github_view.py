@@ -14,8 +14,8 @@ from typing import Callable
 
 import flet as ft
 
-from ..core import (GitError, GitHubClient, GitHubError, GitHubUser, GitRepo, RemoteEntry, RemoteRepo,
-                    RepoSnapshot, add_history, clear_history, clear_token, load_history, load_push_branch,
+from ..core import (FIX_LABEL, FixOption, GitError, GitHubClient, GitHubError, GitHubUser, GitRepo, RemoteEntry, RemoteRepo,
+                    PushRejected, RepoSnapshot, SyncState, add_history, clear_history, clear_token, load_history, load_push_branch,
                     load_token, parse_github_url, parse_repo_ref, remove_history, save_push_branch,
                     save_token)
 from . import theme as t
@@ -63,6 +63,7 @@ class GitHubPanel:
         self._loads = 0                                   # loads in flight (they never block the buttons)
         self._refreshing = False
         self._refresh_again = False
+        self.push_rejected = False                        # GitHub refused the last push: offer "Fix the problem"
         self._want_auto = True                            # preselect the repository that origin points to
         self._logged_state: tuple | None = None           # last button state written to the log
 
@@ -109,6 +110,9 @@ class GitHubPanel:
         self.push_btn = ft.FilledButton("Push to GitHub", icon=ft.Icons.CLOUD_UPLOAD, on_click=self.push,
                                         bgcolor=t.ACCENT, color="#04140c")
         self.link_btn = ft.OutlinedButton("", icon=ft.Icons.LINK, on_click=self.link_origin, visible=False)
+        self.fix_btn = ft.FilledButton(FIX_LABEL, icon=ft.Icons.BUILD, on_click=self.fix_problem, visible=False,
+                                       bgcolor="#f2cc60", color="#1a1400",
+                                       tooltip="GitHub and your project have drifted apart: choose how to join them")
         self.commit_why = txt("", size=11, color=t.MUTED)
         self.push_why = txt("", size=11, color=t.MUTED)
         local_card = ft.Container(
@@ -122,7 +126,7 @@ class GitHubPanel:
                 self.local_info, self.local_status,
                 ft.Row(controls=[self.message_field]),
                 ft.Row(controls=[self.target_field]),
-                ft.Row(spacing=8, wrap=True, controls=[self.commit_btn, self.push_btn, self.link_btn]),
+                ft.Row(spacing=8, wrap=True, controls=[self.commit_btn, self.push_btn, self.fix_btn, self.link_btn]),
                 self.commit_why, self.push_why, self.notice]))
         self.repo_header = ft.Column(spacing=6)
         self.branch_dropdown = ft.Dropdown(options=[], dense=True, text_size=13, width=220,
@@ -224,8 +228,14 @@ class GitHubPanel:
         self._paint_buttons()
         self.page.update()
 
+        rejected = {"yes": False}
+
         def work():
-            value = action()
+            try:
+                value = action()
+            except PushRejected:
+                rejected["yes"] = True                   # (worker thread: only a flag, no controls)
+                raise
             try:
                 return value, repo.snapshot()
             except GitError:
@@ -236,6 +246,8 @@ class GitHubPanel:
             log.info("%s %s", label, f"FAILED: {error}" if error else "finished")
             if snapshot is not None and repo is self.get_repo():
                 self.local, self.local_error = snapshot, None
+            if rejected["yes"]:
+                self.push_rejected = True
             if error:
                 self._notice(f"⚠ {error}", t.DEL_FG)
                 self.refresh_local()                      # the state may have changed anyway
@@ -251,6 +263,7 @@ class GitHubPanel:
             except Exception as exc:
                 log.exception("GitHub tab: follow-up failed")
                 self._notice(f"⚠ Unexpected error: {exc}", t.DEL_FG)
+            self._paint_local()                           # `done` may have changed what the buttons depend on
             self.page.update()
 
         self._spawn(work, ok, lambda msg: finish(error=msg))
@@ -717,6 +730,7 @@ class GitHubPanel:
         return (self.target_field.value or "").strip() or None
 
     def _target_changed(self, e=None) -> None:
+        self.push_rejected = False                          # a different target branch: the old refusal is moot
         self._paint_buttons()
         self.page.update()
 
@@ -751,7 +765,7 @@ class GitHubPanel:
         differs = sel is not None and (gh is None or gh.lower() != sel.full_name.lower())
         self.link_btn.visible = differs
         if differs:
-            self.link_btn.text = f"{'Set' if url else 'Link as'} origin → {sel.full_name}"
+            self.link_btn.content = f"{'Set' if url else 'Link as'} origin → {sel.full_name}"   # Flet 1.x: no .text
         self._paint_buttons()
 
     def _commit_reason(self) -> str | None:
@@ -782,6 +796,8 @@ class GitHubPanel:
         self.commit_btn.disabled = self.acting or commit_why is not None
         self.push_btn.disabled = self.acting or push_why is not None
         self.link_btn.disabled = self.acting
+        self.fix_btn.visible = self._fix_needed()
+        self.fix_btn.disabled = self.acting
         self.commit_why.value = commit_why or ""
         extra = ""
         if push_why is None and self.local and self.local.status.changes:
@@ -841,6 +857,7 @@ class GitHubPanel:
         save_push_branch(repo.root, target or "")          # remembered for this project
 
         def done(result):
+            self.push_rejected = False
             self._ok(f"{result}" + (f" — github.com/{gh}" if gh else ""))
             self._remember(self._known(gh))
             self.on_history_changed()
@@ -873,3 +890,84 @@ class GitHubPanel:
         # plain URL: the token is never stored in git config
         self._act("Linking…", lambda: repo.set_remote("origin", sel.clone_url),
                   lambda _: (self._remember(sel), self._ok(f"origin now points to {sel.full_name}")))
+
+    # ------------------------------------------------------- fix the problem
+    def _fix_needed(self) -> bool:
+        """Show the button when GitHub refused a push, GitHub is ahead, or a merge/rebase is unfinished."""
+        if self.local is None:
+            return False
+        st = self.local.status
+        return bool(self.push_rejected or st.operation or st.conflicts or st.behind)
+
+    def fix_problem(self, e=None) -> None:
+        repo = self.get_repo()
+        if self.acting or repo is None or self.local is None:
+            return
+        token, target = self.token, self._target()
+
+        def done(state: SyncState) -> None:
+            if repo is not self.get_repo():
+                return
+            if state.kind in ("in_sync", "missing") and self.push_rejected:
+                self.push_rejected = False                  # nothing is wrong any more
+                self._paint_buttons()
+            self._show_fix_dialog(repo, state)
+
+        self._load("Checking what GitHub has…", lambda: repo.diagnose("origin", token=token, branch=target), done)
+
+    def _close_dialog(self, e=None) -> None:
+        self.page.pop_dialog()
+
+    def _show_fix_dialog(self, repo: GitRepo, state: SyncState) -> None:
+        options = repo.fix_options(state)
+        body: list[ft.Control] = [txt(repo.describe_state(state), size=13, selectable=True)]
+        if options:
+            body += [txt("Choose how to fix it:", size=12, color=t.MUTED),
+                     *[self._fix_card(repo, state, o) for o in options]]
+        self.page.show_dialog(ft.AlertDialog(
+            modal=True, title=ft.Text(FIX_LABEL),
+            content=ft.Column(tight=True, spacing=10, width=540, scroll=ft.ScrollMode.AUTO, controls=body),
+            actions=[ft.TextButton("Cancel" if options else "Close", on_click=self._close_dialog)]))
+
+    def _fix_card(self, repo: GitRepo, state: SyncState, option: FixOption) -> ft.Control:
+        tag = [txt("recommended", size=11, color=t.ADD_FG)] if option.recommended else \
+              [txt("destructive", size=11, color=t.DEL_FG)] if option.risky else []
+        return ft.Container(
+            ink=True, padding=10, border_radius=8, on_click=lambda e: self._choose_fix(repo, state, option),
+            border=ft.Border.all(1, t.DEL_FG if option.risky else t.ACCENT if option.recommended else t.BORDER),
+            content=ft.Column(spacing=2, controls=[
+                ft.Row(spacing=8, controls=[txt(option.title, size=13, weight=ft.FontWeight.W_700, expand=True), *tag]),
+                txt(option.detail, size=12, color=t.MUTED)]))
+
+    def _choose_fix(self, repo: GitRepo, state: SyncState, option: FixOption) -> None:
+        self.page.pop_dialog()
+        if not option.risky:
+            self._run_fix(repo, state, option)
+            return
+        self.page.show_dialog(ft.AlertDialog(
+            modal=True, title=ft.Text("Overwrite GitHub?"),
+            content=ft.Text(f"The {state.behind} commit(s) that are only on GitHub's “{state.target}” will be removed "
+                            "from that branch. THREADLINE cannot bring them back. Continue?"),
+            actions=[ft.TextButton("Cancel", on_click=self._close_dialog),
+                     ft.FilledButton("Overwrite GitHub", bgcolor=t.DEL_FG, color="#ffffff",
+                                     on_click=lambda e: (self.page.pop_dialog(), self._run_fix(repo, state, option)))]))
+
+    def _run_fix(self, repo: GitRepo, state: SyncState, option: FixOption) -> None:
+        token, target = self.token, self._target()
+        lease = state.remote_sha if option.key == "force" else None   # "only if GitHub still has what I saw"
+        _, gh = self._origin()
+        labels = {"merge": "Merging and pushing…", "rebase": "Rebasing and pushing…", "force": "Overwriting GitHub…",
+                  "update": "Updating from GitHub…", "continue": "Finishing and pushing…", "abort": "Aborting…"}
+
+        def action():
+            return repo.apply_fix(option.key, "origin", token=token, branch=target, lease=lease)
+
+        def done(message):
+            self.push_rejected = False
+            self._ok(message + (f" — github.com/{gh}" if gh and option.key != "abort" else ""))
+            self._remember(self._known(gh))
+            self.on_history_changed()
+            if self.selected and gh and self.selected.full_name.lower() == gh.lower():
+                self._load_tree(branches=True, quiet=True)
+
+        self._act(labels.get(option.key, "Fixing…"), action, done)

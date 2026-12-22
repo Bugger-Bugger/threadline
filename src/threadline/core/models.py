@@ -105,3 +105,42 @@ class RepoSnapshot:
     remotes: dict
     commit_reason: str | None      # None = "commit all" would work
     push_reason: str | None        # git-side reason why a push to origin would not work, else None
+
+
+@dataclass(frozen=True, slots=True)
+class SyncState:
+    """How the current branch stands against its GitHub counterpart (right after a fetch)."""
+    branch: str | None                  # local branch
+    target: str                         # branch on the remote the push goes to
+    remote: str
+    remote_exists: bool
+    remote_sha: str | None = None
+    ahead: int = 0                      # commits only we have
+    behind: int = 0                     # commits only GitHub has
+    unrelated: bool = False             # the two histories share no commit at all
+    operation: str | None = None        # an unfinished merge / rebase / ...
+    conflicts: tuple[str, ...] = ()
+    tracked_changes: int = 0            # staged + modified files (untracked ones do not count)
+
+    @property
+    def kind(self) -> str:
+        if self.operation:
+            return "operation"
+        if not self.remote_exists:
+            return "missing"
+        if self.unrelated:
+            return "unrelated"
+        if self.ahead and self.behind:
+            return "diverged"
+        if self.behind:
+            return "behind"
+        return "in_sync"
+
+
+@dataclass(frozen=True, slots=True)
+class FixOption:
+    key: str                            # merge | rebase | force | update | continue | abort
+    title: str
+    detail: str
+    recommended: bool = False
+    risky: bool = False
